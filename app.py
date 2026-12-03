@@ -4,6 +4,8 @@ import re
 from datetime import datetime
 
 import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -17,6 +19,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
+    Image as RLImage,
     PageBreak,
     Paragraph,
     SimpleDocTemplate,
@@ -39,6 +42,17 @@ REQUIRED_COLUMNS = [
     "İptal Tarihi",
 ]
 
+# KVKK Veri Minimizasyonu: Yalnızca istatistiksel analiz için gerekli sütunlar belleğe alınır.
+# "Hasta Adı Soyadı" gibi doğrudan kimlik belirleyici sütunlar okuma aşamasında dışarıda bırakılır.
+ALLOWED_READ_COLUMNS = {
+    "Erişim Numarası",
+    "Kurum",
+    "Kayıt Tarihi",
+    "İptal Tarihi",
+    "Hasta Yaşı",
+    "Not",
+}
+
 TURKISH_DAYS = {
     0: "Pazartesi",
     1: "Salı",
@@ -48,6 +62,10 @@ TURKISH_DAYS = {
     5: "Cumartesi",
     6: "Pazar",
 }
+
+SHIFT_IN_HOURS = "Mesai İçi (08:00–17:00)"
+SHIFT_AFTER_17 = "17:00 Sonrası (Ek Mesai / Esnek Çalışma)"
+SHIFT_BEFORE_8 = "08:00 Öncesi (Mesai Dışı)"
 
 
 def register_pdf_fonts() -> tuple[str, str]:
@@ -94,6 +112,14 @@ def classify_institution(name: str) -> str:
     return "Diğer"
 
 
+def classify_shift(hour: int) -> str:
+    if 8 <= hour < 17:
+        return SHIFT_IN_HOURS
+    if hour >= 17:
+        return SHIFT_AFTER_17
+    return SHIFT_BEFORE_8
+
+
 @st.cache_data(show_spinner=False)
 def load_and_clean_files(
     uploaded_files_bytes: list[tuple[str, bytes]], drop_duplicates: bool
@@ -103,7 +129,13 @@ def load_and_clean_files(
         excel_buffer = io.BytesIO(file_bytes)
         xls = pd.ExcelFile(excel_buffer)
         for sheet in xls.sheet_names:
-            df_sheet = pd.read_excel(xls, sheet_name=sheet)
+            # Bellek seviyesinde KVKK minimizasyonu: usecols ile yalnızca izin verilen sütunlar okunur
+            df_sheet = pd.read_excel(
+                xls,
+                sheet_name=sheet,
+                usecols=lambda col: str(col).strip() in ALLOWED_READ_COLUMNS,
+            )
+            df_sheet.columns = [str(c).strip() for c in df_sheet.columns]
             missing = [col for col in REQUIRED_COLUMNS if col not in df_sheet.columns]
             if missing:
                 raise ValueError(
@@ -130,6 +162,8 @@ def load_and_clean_files(
     df["Tarih"] = df["Kayıt Tarihi"].dt.date
     df["Gün Adı"] = df["Kayıt Tarihi"].dt.dayofweek.map(TURKISH_DAYS)
     df["Hafta Sonu"] = df["Kayıt Tarihi"].dt.dayofweek >= 5
+    df["Saat"] = df["Kayıt Tarihi"].dt.hour
+    df["Mesai Dilimi"] = df["Saat"].apply(classify_shift)
     df["Durum"] = df["İptal Tarihi"].isna().map({True: "Aktif", False: "İptal"})
     df["Kurum Tipi"] = df["Kurum"].apply(classify_institution)
 
@@ -199,6 +233,7 @@ def build_excel_export(
     kurum_summary: pd.DataFrame,
     daily_summary: pd.DataFrame,
     type_summary: pd.DataFrame,
+    shift_kurum_summary: pd.DataFrame,
 ) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -246,10 +281,23 @@ def build_excel_export(
         )
         type_export.to_excel(writer, sheet_name="Kurum_Turu_Ozeti", index=False)
 
+        shift_export = shift_kurum_summary.rename(
+            columns={
+                "Kurum Tipi": "Kurum Türü",
+                "Mesai_Ici": "Mesai İçi (08:00-17:00)",
+                "Ek_Mesai_17_Sonrasi": "17:00 Sonrası (Ek Mesai)",
+                "Mesai_Oncesi_08": "08:00 Öncesi",
+                "Toplam": "Toplam Seçili İşlem",
+                "Ek_Mesai_Orani_%": "17:00 Sonrası Payı (%)",
+            }
+        )
+        shift_export.to_excel(writer, sheet_name="Mesai_Saatlik_Analizi", index=False)
+
         style_worksheet(writer.sheets["Kurum_Gun_Matrisi"], freeze_cell="B2", bold_last_row=True)
         style_worksheet(writer.sheets["Kurum_Ozeti"], freeze_cell="B2", bold_last_row=False)
         style_worksheet(writer.sheets["Gunluk_Ozet"], freeze_cell="B2", bold_last_row=False)
         style_worksheet(writer.sheets["Kurum_Turu_Ozeti"], freeze_cell="B2", bold_last_row=False)
+        style_worksheet(writer.sheets["Mesai_Saatlik_Analizi"], freeze_cell="B2", bold_last_row=False)
 
     return output.getvalue()
 
@@ -584,6 +632,684 @@ def build_pdf_export(
     return buffer.getvalue()
 
 
+def build_matrix_excel_export(matrix_df: pd.DataFrame) -> bytes:
+    """Sadece Kurum x Gün İşlem Matrisini içeren tek sayfalık Excel (.xlsx) çıktısı üretir."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        matrix_out = matrix_df.reset_index().rename(columns={"index": "Kurum"})
+        matrix_out.to_excel(writer, sheet_name="Kurum_Gun_Matrisi", index=False)
+        style_worksheet(writer.sheets["Kurum_Gun_Matrisi"], freeze_cell="B2", bold_last_row=True)
+    return output.getvalue()
+
+
+def build_matrix_pdf_export(
+    matrix_df: pd.DataFrame,
+    sorted_dates: list[str],
+    meta_info: dict,
+) -> bytes:
+    """Sadece Kurum x Gün İşlem Matrisini içeren A4 Yatay PDF çıktısı üretir."""
+    font_regular, font_bold = register_pdf_fonts()
+    buffer = io.BytesIO()
+
+    page_w, page_h = landscape(A4)
+    margin = 12 * mm
+    usable_width = page_w - 2 * margin
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        leftMargin=margin,
+        rightMargin=margin,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title="Kurum x Gün Mamografi İşlem Matrisi",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "MatrixReportTitle",
+        parent=styles["Heading1"],
+        fontName=font_bold,
+        fontSize=13.5,
+        leading=17,
+        textColor=colors.HexColor("#102A43"),
+        spaceAfter=3,
+    )
+    subtitle_style = ParagraphStyle(
+        "MatrixReportSubtitle",
+        parent=styles["Normal"],
+        fontName=font_regular,
+        fontSize=8.5,
+        leading=12,
+        textColor=colors.HexColor("#486581"),
+        spaceAfter=7,
+    )
+    section_style = ParagraphStyle(
+        "MatrixSectionHeader",
+        parent=styles["Heading2"],
+        fontName=font_bold,
+        fontSize=10,
+        leading=13,
+        textColor=colors.HexColor("#1B365D"),
+        spaceBefore=4,
+        spaceAfter=5,
+    )
+    cell_left_style = ParagraphStyle(
+        "MatrixCellLeft",
+        parent=styles["Normal"],
+        fontName=font_regular,
+        fontSize=7.2,
+        leading=8.8,
+        textColor=colors.HexColor("#1F2933"),
+    )
+    cell_bold_left_style = ParagraphStyle(
+        "MatrixCellBoldLeft",
+        parent=styles["Normal"],
+        fontName=font_bold,
+        fontSize=7.2,
+        leading=8.8,
+        textColor=colors.HexColor("#102A43"),
+    )
+
+    elements = []
+    elements.append(
+        Paragraph("KURUM x GÜN MAMOGRAFİ İŞLEM MATRİSİ", title_style)
+    )
+    elements.append(
+        Paragraph(
+            f"Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
+            f"İşlem Kapsamı: <b>{meta_info['status_choice']}</b> &nbsp;|&nbsp; "
+            f"Rapor Oluşturma: <b>{meta_info['generated_at']}</b>",
+            subtitle_style,
+        )
+    )
+
+    chunk_size = 13
+    date_chunks = [
+        sorted_dates[i : i + chunk_size] for i in range(0, len(sorted_dates), chunk_size)
+    ]
+    if not date_chunks:
+        date_chunks = [[]]
+
+    for chunk_idx, date_chunk in enumerate(date_chunks, start=1):
+        is_last_chunk = chunk_idx == len(date_chunks)
+        range_label = f"{date_chunk[0]} – {date_chunk[-1]}" if date_chunk else "-"
+        elements.append(
+            Paragraph(
+                f"Kurum x Gün İşlem Matrisi ({range_label} | Bölüm {chunk_idx}/{len(date_chunks)})",
+                section_style,
+            )
+        )
+
+        short_headers = [d[:5] for d in date_chunk]
+        extra_headers = ["TOPLAM", "G.ORT"] if is_last_chunk else []
+        mat_headers = ["Kurum Adı"] + short_headers + extra_headers
+        mat_rows = [mat_headers]
+
+        for kurum_name, row in matrix_df.iterrows():
+            is_total_row = kurum_name == "GENEL TOPLAM"
+            p_style = cell_bold_left_style if is_total_row else cell_left_style
+            r_cells = [Paragraph(str(kurum_name), p_style)]
+            for d_col in date_chunk:
+                val = int(row[d_col])
+                r_cells.append(str(val) if val > 0 else "-")
+            if is_last_chunk:
+                r_cells.append(f"{int(row['TOPLAM']):,}".replace(",", "."))
+                r_cells.append(f"{row['GÜNLÜK ORT.']:.1f}")
+            mat_rows.append(r_cells)
+
+        num_data_cols = len(date_chunk) + len(extra_headers)
+        kurum_col_w = 88 * mm
+        rem_w = usable_width - kurum_col_w
+        data_col_w = rem_w / max(num_data_cols, 1)
+        col_widths = [kurum_col_w] + [data_col_w] * num_data_cols
+
+        mat_table = Table(mat_rows, colWidths=col_widths, repeatRows=1)
+        mat_style_cmds = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B365D")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), font_bold),
+            ("FONTSIZE", (0, 0), (-1, 0), 7),
+            ("FONTNAME", (0, 1), (-1, -2), font_regular),
+            ("FONTSIZE", (0, 1), (-1, -1), 6.8),
+            ("FONTNAME", (0, -1), (-1, -1), font_bold),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#D9E2EC")),
+            ("ALIGN", (0, 0), (0, -1), "LEFT"),
+            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#F8FAFC")]),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ]
+        if is_last_chunk:
+            mat_style_cmds.append(("FONTNAME", (-2, 1), (-1, -1), font_bold))
+            mat_style_cmds.append(("BACKGROUND", (-2, 1), (-1, -2), colors.HexColor("#F0F4F8")))
+
+        mat_table.setStyle(TableStyle(mat_style_cmds))
+        elements.append(mat_table)
+
+        if not is_last_chunk:
+            elements.append(PageBreak())
+
+    def draw_footer(canvas_obj, doc_obj):
+        canvas_obj.saveState()
+        canvas_obj.setFont(font_regular, 7.5)
+        canvas_obj.setFillColor(colors.HexColor("#627D98"))
+        canvas_obj.drawString(
+            margin,
+            8 * mm,
+            "Mamografi İşlem Raporlama Sistemi | Kurum x Gün İşlem Matrisi",
+        )
+        canvas_obj.drawRightString(
+            page_w - margin,
+            8 * mm,
+            f"Sayfa {doc_obj.page}",
+        )
+        canvas_obj.restoreState()
+
+    doc.build(elements, onFirstPage=draw_footer, onLaterPages=draw_footer)
+    return buffer.getvalue()
+
+
+def _create_scorecard_chart(
+    inst_daily_df: pd.DataFrame,
+    inst_hourly_series: pd.Series,
+    inst_daily_avg: float,
+    prov_daily_avg: float,
+) -> io.BytesIO:
+    """Kuruma özel tek sayfalık karne için günlük seyir ve saatlik yoğunluk çift grafiği üretir."""
+    plt.rcParams["font.family"] = "DejaVu Sans"
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 2.75), dpi=220)
+    fig.patch.set_facecolor("white")
+
+    # Sol panel: Günlük aktif işlem seyri
+    x_labels = [d[:5] for d in inst_daily_df["Tarih_Str"]]
+    y_vals = inst_daily_df["Aktif_Islem"].tolist()
+    x_pos = list(range(len(x_labels)))
+
+    ax1.bar(x_pos, y_vals, color="#1B365D", width=0.68, label="Günlük Aktif İşlem")
+    if len(x_pos) > 0:
+        ax1.axhline(
+            inst_daily_avg,
+            color="#2B6CB0",
+            linestyle="--",
+            linewidth=1.1,
+            label=f"Kurum Ort. ({inst_daily_avg:.1f})",
+        )
+        ax1.axhline(
+            prov_daily_avg,
+            color="#D97706",
+            linestyle=":",
+            linewidth=1.2,
+            label=f"İl Kurum Ort. ({prov_daily_avg:.1f})",
+        )
+    ax1.set_title("Günlük Aktif İşlem Seyri", fontsize=8.5, fontweight="bold", color="#102A43", pad=6)
+    ax1.set_ylabel("İşlem Sayısı", fontsize=7.5, color="#334E68")
+    step = max(1, len(x_labels) // 10)
+    ax1.set_xticks(x_pos[::step])
+    ax1.set_xticklabels(x_labels[::step], fontsize=6.5, rotation=30, ha="right")
+    ax1.tick_params(axis="y", labelsize=6.8)
+    ax1.grid(axis="y", linestyle="--", alpha=0.35, color="#CBD5E1")
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.legend(loc="upper right", fontsize=6.2, frameon=True, facecolor="#F8FAFC", edgecolor="none")
+
+    # Sağ panel: Saatlik yoğunluk profili (08:00-17:00 Mesai İçi vs 17:00+ Ek Mesai)
+    hours = list(range(8, 22))
+    h_vals = [int(inst_hourly_series.get(h, 0)) for h in hours]
+    h_labels = [f"{h:02d}:00" for h in hours]
+    bar_colors = ["#1B365D" if h < 17 else "#D97706" for h in hours]
+
+    ax2.bar(range(len(hours)), h_vals, color=bar_colors, width=0.68)
+    ax2.axvline(8.5, color="#9FB3C8", linestyle="--", linewidth=0.9)
+    ax2.set_title(
+        "Saatlik Çekim Yoğunluğu (Lacivert: 08-17 | Turuncu: 17:00+)",
+        fontsize=8.2,
+        fontweight="bold",
+        color="#102A43",
+        pad=6,
+    )
+    ax2.set_ylabel("İşlem Sayısı", fontsize=7.5, color="#334E68")
+    ax2.set_xticks(range(0, len(hours), 2))
+    ax2.set_xticklabels([h_labels[i] for i in range(0, len(hours), 2)], fontsize=6.5, rotation=30, ha="right")
+    ax2.tick_params(axis="y", labelsize=6.8)
+    ax2.grid(axis="y", linestyle="--", alpha=0.35, color="#CBD5E1")
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    plt.tight_layout(pad=1.0)
+    img_buf = io.BytesIO()
+    fig.savefig(img_buf, format="png", dpi=220)
+    plt.close(fig)
+    img_buf.seek(0)
+    return img_buf
+
+
+def build_kurum_scorecard_pdf(
+    selected_kurum: str,
+    base_filtered: pd.DataFrame,
+    kurum_summary: pd.DataFrame,
+    sorted_dates: list[str],
+    date_range_str: str,
+) -> bytes:
+    """Seçilen tek bir kurumun günlük performansını, aktif/iptal oranını ve il ortalamasıyla kıyasını içeren 1 sayfalık A4 PDF karne üretir."""
+    font_regular, font_bold = register_pdf_fonts()
+    buffer = io.BytesIO()
+
+    page_w, page_h = A4  # 210mm x 297mm (Tek sayfa dikey kurumsal karne)
+    margin_lr = 12 * mm
+    margin_tb = 10 * mm
+    usable_w = page_w - 2 * margin_lr
+
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=margin_lr,
+        rightMargin=margin_lr,
+        topMargin=margin_tb,
+        bottomMargin=margin_tb,
+        title=f"Kurum Performans Karnesi - {selected_kurum}",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "CardTitle",
+        parent=styles["Heading1"],
+        fontName=font_bold,
+        fontSize=12,
+        leading=15,
+        textColor=colors.white,
+        spaceAfter=2,
+    )
+    header_sub_style = ParagraphStyle(
+        "CardHeaderSub",
+        parent=styles["Normal"],
+        fontName=font_regular,
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor("#D9E2EC"),
+    )
+    sec_style = ParagraphStyle(
+        "CardSec",
+        parent=styles["Heading2"],
+        fontName=font_bold,
+        fontSize=9.2,
+        leading=12,
+        textColor=colors.HexColor("#1B365D"),
+        spaceBefore=4,
+        spaceAfter=3,
+    )
+    note_style = ParagraphStyle(
+        "CardNote",
+        parent=styles["Normal"],
+        fontName=font_regular,
+        fontSize=7.6,
+        leading=10.5,
+        textColor=colors.HexColor("#1F2933"),
+    )
+
+    # Kurum ve İl Geneli Metrik Hesaplamaları
+    inst_all = base_filtered[base_filtered["Kurum"] == selected_kurum].copy()
+    inst_active = inst_all[inst_all["Durum"] == "Aktif"]
+    inst_cancelled = inst_all[inst_all["Durum"] == "İptal"]
+
+    inst_total_cnt = len(inst_all)
+    inst_active_cnt = len(inst_active)
+    inst_cancel_cnt = len(inst_cancelled)
+    inst_cancel_rate = (inst_cancel_cnt / inst_total_cnt * 100) if inst_total_cnt > 0 else 0.0
+    inst_active_days = int(inst_active["Tarih"].nunique())
+    inst_daily_avg = (inst_active_cnt / inst_active_days) if inst_active_days > 0 else 0.0
+
+    inst_in_hours = int(((inst_active["Saat"] >= 8) & (inst_active["Saat"] < 17)).sum())
+    inst_after_17 = int((inst_active["Saat"] >= 17).sum())
+    inst_after_17_rate = (inst_after_17 / inst_active_cnt * 100) if inst_active_cnt > 0 else 0.0
+
+    # İl Geneli ve Kurum Türü Ortalamaları
+    prov_active_all = base_filtered[base_filtered["Durum"] == "Aktif"]
+    prov_total_cnt = len(base_filtered)
+    prov_active_cnt = len(prov_active_all)
+    prov_cancel_cnt = int((base_filtered["Durum"] == "İptal").sum())
+    prov_cancel_rate = (prov_cancel_cnt / prov_total_cnt * 100) if prov_total_cnt > 0 else 0.0
+    prov_share = (inst_active_cnt / prov_active_cnt * 100) if prov_active_cnt > 0 else 0.0
+
+    active_kurums_df = kurum_summary[kurum_summary["Aktif_Islem"] > 0]
+    prov_kurum_avg_total = float(active_kurums_df["Aktif_Islem"].mean()) if not active_kurums_df.empty else 0.0
+    prov_kurum_avg_daily = float(active_kurums_df["Gunluk_Aktif_Ort"].mean()) if not active_kurums_df.empty else 0.0
+
+    prov_after_17_cnt = int((prov_active_all["Saat"] >= 17).sum())
+    prov_after_17_rate = (prov_after_17_cnt / prov_active_cnt * 100) if prov_active_cnt > 0 else 0.0
+
+    # Kurum Sıralaması ve Kurum Türü Ortalaması
+    kurum_row_match = kurum_summary[kurum_summary["Kurum"] == selected_kurum]
+    kurum_type = str(kurum_row_match["Kurum Tipi"].iloc[0]) if not kurum_row_match.empty else "-"
+    rank_list = kurum_summary["Kurum"].tolist()
+    inst_rank = (rank_list.index(selected_kurum) + 1) if selected_kurum in rank_list else "-"
+    total_kurum_cnt = len(rank_list)
+
+    peer_df = active_kurums_df[active_kurums_df["Kurum Tipi"] == kurum_type]
+    peer_avg_total = float(peer_df["Aktif_Islem"].mean()) if not peer_df.empty else prov_kurum_avg_total
+    peer_avg_daily = float(peer_df["Gunluk_Aktif_Ort"].mean()) if not peer_df.empty else prov_kurum_avg_daily
+    peer_all_records = base_filtered[base_filtered["Kurum Tipi"] == kurum_type]
+    peer_cancel_rate = (
+        float((peer_all_records["Durum"] == "İptal").sum()) / len(peer_all_records) * 100
+        if len(peer_all_records) > 0
+        else prov_cancel_rate
+    )
+    peer_active_records = peer_all_records[peer_all_records["Durum"] == "Aktif"]
+    peer_after_17_rate = (
+        float((peer_active_records["Saat"] >= 17).sum()) / len(peer_active_records) * 100
+        if len(peer_active_records) > 0
+        else prov_after_17_rate
+    )
+
+    elements = []
+
+    # 1. Üst Kurumsal Başlık Bandı
+    banner_table = Table(
+        [
+            [Paragraph("MAMOGRAFİ TARAMA HİZMETLERİ — KURUM PERFORMANS KARNESİ", title_style)],
+            [
+                Paragraph(
+                    f"<b>Kurum:</b> {selected_kurum}<br/>"
+                    f"<b>Kurum Türü:</b> {kurum_type} &nbsp;|&nbsp; "
+                    f"<b>Dönem:</b> {date_range_str} &nbsp;|&nbsp; "
+                    f"<b>Düzenleme:</b> {datetime.now().strftime('%d.%m.%Y %H:%M')}",
+                    header_sub_style,
+                )
+            ],
+        ],
+        colWidths=[usable_w],
+    )
+    banner_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#1B365D")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (0, 0), 6),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 2),
+                ("TOPPADDING", (0, 1), (0, 1), 1),
+                ("BOTTOMPADDING", (0, 1), (0, 1), 6),
+            ]
+        )
+    )
+    elements.append(banner_table)
+    elements.append(Spacer(1, 3 * mm))
+
+    # 2. 6'lı KPI Özeti
+    kpi_rows = [
+        [
+            "Aktif İşlem (İl Sırası)",
+            "İl Toplam Payı",
+            "Günlük Ort. İşlem",
+            "İptal Sayısı / Oranı",
+            "Mesai İçi (08–17)",
+            "17:00+ Ek Mesai",
+        ],
+        [
+            f"{inst_active_cnt:,}".replace(",", ".") + f"  (#{inst_rank}/{total_kurum_cnt})",
+            f"%{prov_share:.2f}",
+            f"{inst_daily_avg:.1f}  ({inst_active_days} gün)",
+            f"{inst_cancel_cnt}  (%{inst_cancel_rate:.2f})",
+            f"{inst_in_hours:,}".replace(",", "."),
+            f"{inst_after_17}  (%{inst_after_17_rate:.1f})",
+        ],
+    ]
+    kpi_tbl = Table(kpi_rows, colWidths=[usable_w / 6.0] * 6)
+    kpi_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), font_bold),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.8),
+                ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F0F4F8")),
+                ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#102A43")),
+                ("FONTNAME", (0, 1), (-1, 1), font_bold),
+                ("FONTSIZE", (0, 1), (-1, 1), 8.2),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#BCCCDC")),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ]
+        )
+    )
+    elements.append(kpi_tbl)
+    elements.append(Spacer(1, 2.5 * mm))
+
+    # 3. İl Ortalaması ve Kurum Türü Kıyaslama Tablosu
+    elements.append(Paragraph("1. İl Geneli ve Eşdeğer Kurum Türü Ortalamaları ile Kıyaslama", sec_style))
+
+    diff_total_pct = (
+        ((inst_active_cnt - prov_kurum_avg_total) / prov_kurum_avg_total * 100)
+        if prov_kurum_avg_total > 0
+        else 0.0
+    )
+    diff_daily_pct = (
+        ((inst_daily_avg - prov_kurum_avg_daily) / prov_kurum_avg_daily * 100)
+        if prov_kurum_avg_daily > 0
+        else 0.0
+    )
+    diff_cancel_pts = inst_cancel_rate - prov_cancel_rate
+    diff_after17_pts = inst_after_17_rate - prov_after_17_rate
+
+    comp_rows = [
+        [
+            "Performans Göstergesi",
+            "Seçili Kurum",
+            f"{kurum_type} Ort.",
+            "İl Kurum Ort.",
+            "İl Ortalamasına Göre Fark",
+        ],
+        [
+            "Dönem Toplam Aktif İşlem Sayısı",
+            f"{inst_active_cnt:,}".replace(",", "."),
+            f"{peer_avg_total:,.1f}".replace(",", "."),
+            f"{prov_kurum_avg_total:,.1f}".replace(",", "."),
+            f"{diff_total_pct:+.1f}%",
+        ],
+        [
+            "Çalışılan Gün Başına Günlük Ort. İşlem",
+            f"{inst_daily_avg:.1f}",
+            f"{peer_avg_daily:.1f}",
+            f"{prov_kurum_avg_daily:.1f}",
+            f"{diff_daily_pct:+.1f}%",
+        ],
+        [
+            "Kayıt İptal Oranı (%) [Düşük Olması Olumlu]",
+            f"%{inst_cancel_rate:.2f}",
+            f"%{peer_cancel_rate:.2f}",
+            f"%{prov_cancel_rate:.2f}",
+            f"{diff_cancel_pts:+.2f} puan",
+        ],
+        [
+            "17:00 Sonrası Ek Mesai / Esnek Çalışma Payı (%)",
+            f"%{inst_after_17_rate:.2f}",
+            f"%{peer_after_17_rate:.2f}",
+            f"%{prov_after_17_rate:.2f}",
+            f"{diff_after17_pts:+.2f} puan",
+        ],
+    ]
+
+    if "Hasta Yaşı" in base_filtered.columns and inst_active["Hasta Yaşı"].notna().any():
+        inst_age = float(inst_active["Hasta Yaşı"].mean())
+        peer_age = float(peer_active_records["Hasta Yaşı"].mean()) if peer_active_records["Hasta Yaşı"].notna().any() else inst_age
+        prov_age = float(prov_active_all["Hasta Yaşı"].mean()) if prov_active_all["Hasta Yaşı"].notna().any() else inst_age
+        comp_rows.append(
+            [
+                "Ortalama Tarama Yaşı (Yıl)",
+                f"{inst_age:.1f}",
+                f"{peer_age:.1f}",
+                f"{prov_age:.1f}",
+                f"{inst_age - prov_age:+.1f} yıl",
+            ]
+        )
+
+    comp_tbl = Table(
+        comp_rows,
+        colWidths=[68 * mm, 26 * mm, 32 * mm, 28 * mm, 32 * mm],
+    )
+    comp_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B365D")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), font_bold),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.2),
+                ("FONTNAME", (0, 1), (-1, -1), font_regular),
+                ("FONTNAME", (1, 1), (1, -1), font_bold),
+                ("FONTSIZE", (0, 1), (-1, -1), 7.2),
+                ("ALIGN", (0, 0), (0, -1), "LEFT"),
+                ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    elements.append(comp_tbl)
+    elements.append(Spacer(1, 2.5 * mm))
+
+    # 4. Günlük Seyir & Saatlik Yoğunluk Grafiği
+    elements.append(Paragraph("2. Günlük Performans Seyri ve Saatlik Çalışma Profili", sec_style))
+
+    inst_daily_map = inst_active.groupby(pd.to_datetime(inst_active["Tarih"]).dt.strftime("%d.%m.%Y")).size()
+    inst_cancel_map = inst_cancelled.groupby(pd.to_datetime(inst_cancelled["Tarih"]).dt.strftime("%d.%m.%Y")).size()
+
+    daily_records = []
+    for d_str in sorted_dates:
+        daily_records.append(
+            {
+                "Tarih_Str": d_str,
+                "Aktif_Islem": int(inst_daily_map.get(d_str, 0)),
+                "Iptal_Islem": int(inst_cancel_map.get(d_str, 0)),
+            }
+        )
+    inst_daily_df = pd.DataFrame(daily_records)
+    inst_hourly_series = inst_active.groupby("Saat").size()
+
+    chart_buf = _create_scorecard_chart(
+        inst_daily_df=inst_daily_df,
+        inst_hourly_series=inst_hourly_series,
+        inst_daily_avg=inst_daily_avg,
+        prov_daily_avg=prov_kurum_avg_daily,
+    )
+    chart_img = RLImage(chart_buf, width=usable_w, height=49 * mm)
+    elements.append(chart_img)
+    elements.append(Spacer(1, 2 * mm))
+
+    # 5. Günlük İşlem Dökümü (Tek sayfaya sığması için 3 yan yana sütun bloğu)
+    elements.append(Paragraph("3. Dönem İçi Günlük İşlem Dökümü (Aktif / İptal)", sec_style))
+
+    n_days = len(daily_records)
+    n_rows = max(1, (n_days + 2) // 3)
+    grid_headers = ["Tarih", "Aktif", "İptal", "Tarih", "Aktif", "İptal", "Tarih", "Aktif", "İptal"]
+    grid_rows = [grid_headers]
+
+    for r in range(n_rows):
+        row_cells = []
+        for c in range(3):
+            idx = c * n_rows + r
+            if idx < n_days:
+                rec = daily_records[idx]
+                row_cells.extend(
+                    [
+                        rec["Tarih_Str"],
+                        str(rec["Aktif_Islem"]),
+                        str(rec["Iptal_Islem"]) if rec["Iptal_Islem"] > 0 else "-",
+                    ]
+                )
+            else:
+                row_cells.extend(["", "", ""])
+        grid_rows.append(row_cells)
+
+    block_w = usable_w / 3.0
+    grid_col_widths = [block_w * 0.46, block_w * 0.29, block_w * 0.25] * 3
+    grid_tbl = Table(grid_rows, colWidths=grid_col_widths)
+    grid_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), font_bold),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.6),
+                ("FONTNAME", (0, 1), (-1, -1), font_regular),
+                ("FONTSIZE", (0, 1), (-1, -1), 6.5),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
+                ("LINEAFTER", (2, 0), (2, -1), 0.9, colors.HexColor("#829AB1")),
+                ("LINEAFTER", (5, 0), (5, -1), 0.9, colors.HexColor("#829AB1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.8),
+            ]
+        )
+    )
+    elements.append(grid_tbl)
+    elements.append(Spacer(1, 2.5 * mm))
+
+    # 6. Kurumsal Değerlendirme ve Geri Bildirim Özeti
+    cancel_eval = (
+        f"İl ortalamasının (%{prov_cancel_rate:.2f}) altında kalarak olumlu seyretmektedir."
+        if inst_cancel_rate <= prov_cancel_rate
+        else f"İl ortalamasının (%{prov_cancel_rate:.2f}) üzerindedir; kayıt iptal nedenlerinin gözden geçirilmesi önerilir."
+    )
+    volume_eval = (
+        f"günlük ortalama {inst_daily_avg:.1f} işlem ile il kurum ortalamasının ({prov_kurum_avg_daily:.1f}) üzerinde performans göstermiştir."
+        if inst_daily_avg >= prov_kurum_avg_daily
+        else f"günlük ortalama {inst_daily_avg:.1f} işlem gerçekleştirmiştir (İl kurum ortalaması: {prov_kurum_avg_daily:.1f})."
+    )
+    shift_eval = (
+        f"17:00 sonrası ek mesai / esnek çalışma kapsamında {inst_after_17} aktif çekim (%{inst_after_17_rate:.1f}) yapılmıştır."
+        if inst_after_17 > 0
+        else "Tüm aktif çekimler 08:00–17:00 mesai saatleri içerisinde gerçekleştirilmiştir."
+    )
+
+    feedback_text = (
+        f"<b>Kurumsal Değerlendirme Notu:</b> İncelenen dönemde kurumunuz toplam <b>{inst_active_cnt:,}</b> ".replace(",", ".")
+        + f"aktif mamografi işlemi ile il genelinde <b>{total_kurum_cnt} kurum arasında {inst_rank}. sırada</b> yer almış ve "
+        + f"{volume_eval} İptal oranı (%{inst_cancel_rate:.2f}) {cancel_eval} {shift_eval}"
+    )
+
+    fb_tbl = Table([[Paragraph(feedback_text, note_style)]], colWidths=[usable_w])
+    fb_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0F4F8")),
+                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#9FB3C8")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    elements.append(fb_tbl)
+
+    def draw_scorecard_footer(canvas_obj, doc_obj):
+        canvas_obj.saveState()
+        canvas_obj.setFont(font_regular, 7)
+        canvas_obj.setFillColor(colors.HexColor("#627D98"))
+        canvas_obj.drawString(
+            margin_lr,
+            5.5 * mm,
+            "KVKK Uyumlu İstatistiksel Geri Bildirim Karnesi — Hasta kimlik verileri işlenmemiştir.",
+        )
+        canvas_obj.drawRightString(page_w - margin_lr, 5.5 * mm, f"Sayfa {doc_obj.page} / 1")
+        canvas_obj.restoreState()
+
+    doc.build(elements, onFirstPage=draw_scorecard_footer, onLaterPages=draw_scorecard_footer)
+    return buffer.getvalue()
+
+
 # --- BAŞLIK ---
 st.title("Kurum ve Gün Bazlı Mamografi İşlem Raporlama Sistemi")
 st.caption(
@@ -595,12 +1321,13 @@ uploaded_files = st.file_uploader(
     "Excel Dosyalarını Yükleyin (Birden fazla dosya seçebilirsiniz)",
     type=["xlsx", "xls"],
     accept_multiple_files=True,
-    help="Erişim Numarası, Kurum, Kayıt Tarihi ve İptal Tarihi sütunlarını içeren Excel dosyaları.",
+    help="KVKK Minimizasyonu: Hasta Adı Soyadı sütunu okuma aşamasında (usecols) dışarıda bırakılarak belleğe hiç alınmaz.",
 )
 
 if not uploaded_files:
     st.info(
-        "Başlamak için yukarıdaki alandan bir veya birden fazla AccessionList Excel dosyası yükleyin."
+        "Başlamak için yukarıdaki alandan bir veya birden fazla AccessionList Excel dosyası yükleyin. "
+        "(KVKK Veri Minimizasyonu kapsamında Hasta Adı Soyadı sütunu dosya okuma aşamasında belleğe hiç alınmaz.)"
     )
     st.stop()
 
@@ -643,6 +1370,16 @@ with st.sidebar:
 
     exclude_weekends = st.checkbox("Hafta Sonlarını (Cmt-Paz) Hariç Tut", value=False)
 
+    shift_choice = st.selectbox(
+        "Çalışma Zamanı Dilimi",
+        options=[
+            "Tümü (Mesai İçi + 17:00 Sonrası)",
+            SHIFT_IN_HOURS,
+            SHIFT_AFTER_17,
+        ],
+        index=0,
+    )
+
     all_types = sorted(df_all["Kurum Tipi"].unique().tolist())
     selected_types = st.multiselect(
         "Kurum Türü",
@@ -660,6 +1397,7 @@ with st.sidebar:
         placeholder="Tüm kurumlar dahil...",
     )
 
+# --- FİLTRE UYGULAMA ---
 if isinstance(date_range, tuple) and len(date_range) == 2:
     start_date, end_date = date_range
 else:
@@ -673,6 +1411,11 @@ base_filtered = df_all[
 
 if exclude_weekends:
     base_filtered = base_filtered[~base_filtered["Hafta Sonu"]]
+
+if shift_choice == SHIFT_IN_HOURS:
+    base_filtered = base_filtered[base_filtered["Mesai Dilimi"] == SHIFT_IN_HOURS]
+elif shift_choice == SHIFT_AFTER_17:
+    base_filtered = base_filtered[base_filtered["Mesai Dilimi"] == SHIFT_AFTER_17]
 
 if selected_kurums:
     base_filtered = base_filtered[base_filtered["Kurum"].isin(selected_kurums)]
@@ -803,12 +1546,31 @@ type_grp["Pay_%"] = (
     type_grp["Aktif_Islem"] / max(type_grp["Aktif_Islem"].sum(), 1) * 100
 ).round(2)
 
+# Mesai İçi / Mesai Dışı (17:00 Sonrası) Kurum Özeti
+shift_kurum_grp = (
+    df_filtered.groupby(["Kurum", "Kurum Tipi"])
+    .agg(
+        Mesai_Ici=("Saat", lambda s: int(((s >= 8) & (s < 17)).sum())),
+        Ek_Mesai_17_Sonrasi=("Saat", lambda s: int((s >= 17).sum())),
+        Mesai_Oncesi_08=("Saat", lambda s: int((s < 8).sum())),
+        Toplam=("Erişim Numarası", "count"),
+    )
+    .reset_index()
+    .sort_values(["Ek_Mesai_17_Sonrasi", "Toplam"], ascending=[False, False])
+)
+shift_kurum_grp["Ek_Mesai_Orani_%"] = (
+    shift_kurum_grp["Ek_Mesai_17_Sonrasi"] / shift_kurum_grp["Toplam"].clip(lower=1) * 100
+).round(2)
+
 # --- EXCEL VE PDF İNDİRME BUTONLARI ---
 timestamp_str = datetime.now().strftime("%Y%m%d_%H%M")
-excel_bytes = build_excel_export(pivot_with_totals, kurum_grp, daily_grp, type_grp)
+excel_bytes = build_excel_export(
+    pivot_with_totals, kurum_grp, daily_grp, type_grp, shift_kurum_grp
+)
 
+date_range_label = f"{start_date.strftime('%d.%m.%Y')} - {end_date.strftime('%d.%m.%Y')}"
 pdf_meta = {
-    "date_range": f"{start_date.strftime('%d.%m.%Y')} - {end_date.strftime('%d.%m.%Y')}",
+    "date_range": date_range_label,
     "status_choice": status_choice,
     "generated_at": datetime.now().strftime("%d.%m.%Y %H:%M"),
     "selected_count": f"{len(df_filtered):,}".replace(",", "."),
@@ -839,13 +1601,43 @@ with dl_col2:
         use_container_width=True,
     )
 
+# --- KURUMA ÖZEL TEK SAYFALIK KARNE (PDF) ---
+with st.expander("Kuruma Özel Tek Sayfalık Karne (PDF) Oluştur", expanded=False):
+    sc_col1, sc_col2 = st.columns([2.6, 1.4])
+    with sc_col1:
+        scorecard_kurum = st.selectbox(
+            "Karne Hazırlanacak Kurumu Seçin",
+            options=kurum_grp["Kurum"].tolist(),
+            key="scorecard_kurum_select",
+        )
+    with sc_col2:
+        st.write("")
+        st.write("")
+        scorecard_pdf_bytes = build_kurum_scorecard_pdf(
+            selected_kurum=scorecard_kurum,
+            base_filtered=base_filtered,
+            kurum_summary=kurum_grp,
+            sorted_dates=sorted_dates,
+            date_range_str=date_range_label,
+        )
+        safe_kurum_slug = re.sub(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]+", "_", scorecard_kurum)[:45]
+        st.download_button(
+            label="Kurum Karnesini İndir (Tek Sayfa PDF)",
+            data=scorecard_pdf_bytes,
+            file_name=f"Kurum_Karnesi_{safe_kurum_slug}_{timestamp_str}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
+
 # --- RAPOR SEKMELERİ ---
-tab1, tab2, tab3, tab4 = st.tabs(
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
         "Kurum x Gün Matrisi",
         "Kurum Bazlı Rapor",
         "Gün Gün Trend & Dağılım",
         "Kurum Türü & İptal Analizi",
+        "Mesai İçi / Dışı Saatlik Dağılım",
     ]
 )
 
@@ -864,6 +1656,30 @@ with tab1:
         mask = display_pivot.index.str.contains(kurum_search.strip(), case=False, na=False)
         mask[-1] = True
         display_pivot = display_pivot[mask]
+
+    mat_excel_bytes = build_matrix_excel_export(display_pivot)
+    mat_pdf_bytes = build_matrix_pdf_export(display_pivot, sorted_dates, pdf_meta)
+
+    mat_dl1, mat_dl2, _ = st.columns([1.3, 1.3, 3.4])
+    with mat_dl1:
+        st.download_button(
+            label="Kurum x Gün Matrisi İndir (.xlsx)",
+            data=mat_excel_bytes,
+            file_name=f"Kurum_Gun_Matrisi_{timestamp_str}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+            key="dl_matrix_xlsx",
+        )
+    with mat_dl2:
+        st.download_button(
+            label="Kurum x Gün Matrisi İndir (.pdf)",
+            data=mat_pdf_bytes,
+            file_name=f"Kurum_Gun_Matrisi_{timestamp_str}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            key="dl_matrix_pdf",
+        )
 
     if use_heatmap and len(display_pivot) > 1:
         styled_pivot = (
@@ -1063,4 +1879,112 @@ with tab4:
             use_container_width=True,
             hide_index=True,
             height=520,
+        )
+
+with tab5:
+    st.subheader("Mesai İçi (08:00–17:00) ve 17:00 Sonrası Ek Mesai Saatlik Dağılımı")
+
+    in_hours_cnt = int(((df_filtered["Saat"] >= 8) & (df_filtered["Saat"] < 17)).sum())
+    after_17_cnt = int((df_filtered["Saat"] >= 17).sum())
+    before_8_cnt = int((df_filtered["Saat"] < 8).sum())
+    total_shift_cnt = len(df_filtered)
+
+    in_hours_pct = (in_hours_cnt / total_shift_cnt * 100) if total_shift_cnt > 0 else 0.0
+    after_17_pct = (after_17_cnt / total_shift_cnt * 100) if total_shift_cnt > 0 else 0.0
+    after_17_kurum_cnt = int((shift_kurum_grp["Ek_Mesai_17_Sonrasi"] > 0).sum())
+
+    hourly_all = df_filtered.groupby("Saat").size()
+    peak_hour = int(hourly_all.idxmax()) if not hourly_all.empty else 9
+    peak_hour_cnt = int(hourly_all.max()) if not hourly_all.empty else 0
+
+    sk1, sk2, sk3, sk4 = st.columns(4)
+    sk1.metric(
+        "Mesai İçi (08:00–17:00)",
+        f"{in_hours_cnt:,}".replace(",", "."),
+        delta=f"%{in_hours_pct:.2f} pay",
+    )
+    sk2.metric(
+        "17:00 Sonrası (Ek Mesai)",
+        f"{after_17_cnt:,}".replace(",", "."),
+        delta=f"%{after_17_pct:.2f} pay",
+    )
+    sk3.metric(
+        "17:00 Sonrası Çalışan Kurum",
+        f"{after_17_kurum_cnt} Kurum",
+    )
+    sk4.metric(
+        "En Yoğun Saat Dilimi",
+        f"{peak_hour:02d}:00–{peak_hour + 1:02d}:00",
+        delta=f"{peak_hour_cnt:,} işlem".replace(",", "."),
+    )
+
+    hourly_scope = st.selectbox(
+        "Saatlik Profil Kapsamı",
+        options=["Tüm Seçili Kurumlar (İl Geneli)"] + kurum_grp["Kurum"].tolist(),
+        key="hourly_scope_select",
+    )
+
+    if hourly_scope == "Tüm Seçili Kurumlar (İl Geneli)":
+        scope_df = df_filtered
+    else:
+        scope_df = df_filtered[df_filtered["Kurum"] == hourly_scope]
+
+    hours_range = list(range(min(8, int(scope_df["Saat"].min())), max(22, int(scope_df["Saat"].max()) + 1)))
+    hour_counts = scope_df.groupby("Saat").size().reindex(hours_range, fill_value=0).reset_index()
+    hour_counts.columns = ["Saat", "İşlem Sayısı"]
+    hour_counts["Saat Dilimi"] = hour_counts["Saat"].apply(lambda h: f"{h:02d}:00")
+    hour_counts["Çalışma Dilimi"] = hour_counts["Saat"].apply(classify_shift)
+
+    fig_hourly = px.bar(
+        hour_counts,
+        x="Saat Dilimi",
+        y="İşlem Sayısı",
+        color="Çalışma Dilimi",
+        text="İşlem Sayısı",
+        title=f"Saatlik Mamografi Çekim Yoğunluğu — {hourly_scope}",
+        color_discrete_map={
+            SHIFT_IN_HOURS: "#1B365D",
+            SHIFT_AFTER_17: "#D97706",
+            SHIFT_BEFORE_8: "#64748B",
+        },
+    )
+    fig_hourly.update_traces(textposition="outside")
+    fig_hourly.update_layout(height=420, xaxis_title="Saat Dilimi", yaxis_title="İşlem Sayısı")
+    st.plotly_chart(fig_hourly, use_container_width=True)
+
+    col_s1, col_s2 = st.columns([1.15, 1.35])
+    with col_s1:
+        after17_only = shift_kurum_grp[shift_kurum_grp["Ek_Mesai_17_Sonrasi"] > 0].head(15)
+        if not after17_only.empty:
+            fig_after17 = px.bar(
+                after17_only.sort_values("Ek_Mesai_17_Sonrasi", ascending=True),
+                x="Ek_Mesai_17_Sonrasi",
+                y="Kurum",
+                orientation="h",
+                text="Ek_Mesai_17_Sonrasi",
+                title="17:00 Sonrası En Fazla Çekim Yapan Kurumlar",
+                labels={"Ek_Mesai_17_Sonrasi": "17:00 Sonrası İşlem", "Kurum": ""},
+            )
+            fig_after17.update_traces(marker_color="#D97706", textposition="outside")
+            fig_after17.update_layout(height=max(380, len(after17_only) * 28), yaxis=dict(tickfont=dict(size=10.5)))
+            st.plotly_chart(fig_after17, use_container_width=True)
+        else:
+            st.info("Seçili filtrelerde 17:00 sonrası kayıt bulunmamaktadır.")
+
+    with col_s2:
+        st.markdown("#### Kurum Bazlı Mesai İçi / 17:00 Sonrası Özet Tablosu")
+        st.dataframe(
+            shift_kurum_grp.rename(
+                columns={
+                    "Kurum Tipi": "Kurum Türü",
+                    "Mesai_Ici": "Mesai İçi (08-17)",
+                    "Ek_Mesai_17_Sonrasi": "17:00 Sonrası",
+                    "Mesai_Oncesi_08": "08:00 Öncesi",
+                    "Toplam": "Toplam",
+                    "Ek_Mesai_Orani_%": "17:00+ Payı (%)",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+            height=420,
         )
