@@ -893,6 +893,7 @@ def build_kurum_scorecard_pdf(
     kurum_summary: pd.DataFrame,
     sorted_dates: list[str],
     date_range_str: str,
+    weekday_day_count: int,
 ) -> bytes:
     """Seçilen tek bir kurumun günlük performansını, aktif/iptal oranını ve il ortalamasıyla kıyasını içeren 1 sayfalık A4 PDF karne üretir."""
     font_regular, font_bold = register_pdf_fonts()
@@ -960,7 +961,7 @@ def build_kurum_scorecard_pdf(
     inst_cancel_cnt = len(inst_cancelled)
     inst_cancel_rate = (inst_cancel_cnt / inst_total_cnt * 100) if inst_total_cnt > 0 else 0.0
     inst_active_days = int(inst_active["Tarih"].nunique())
-    inst_daily_avg = (inst_active_cnt / inst_active_days) if inst_active_days > 0 else 0.0
+    inst_daily_avg = inst_active_cnt / max(weekday_day_count, 1)
 
     inst_in_hours = int(((inst_active["Saat"] >= 8) & (inst_active["Saat"] < 17)).sum())
     inst_after_17 = int((inst_active["Saat"] >= 17).sum())
@@ -1439,8 +1440,10 @@ cancel_rate = (total_cancelled / total_all * 100) if total_all > 0 else 0.0
 
 unique_kurum_count = df_filtered["Kurum"].nunique()
 unique_day_count = df_filtered["Tarih"].nunique()
+weekday_day_count = len(pd.bdate_range(start_date, end_date))
+effective_business_days = max(weekday_day_count, 1)
 daily_counts_series = df_filtered.groupby("Tarih").size()
-avg_daily = daily_counts_series.mean() if not daily_counts_series.empty else 0.0
+avg_daily = (len(df_filtered) / effective_business_days) if not df_filtered.empty else 0.0
 peak_day = daily_counts_series.idxmax() if not daily_counts_series.empty else None
 peak_day_val = int(daily_counts_series.max()) if not daily_counts_series.empty else 0
 
@@ -1481,11 +1484,11 @@ pivot_matrix = pd.pivot_table(
 )
 pivot_matrix = pivot_matrix.reindex(columns=sorted_dates, fill_value=0)
 pivot_matrix["TOPLAM"] = pivot_matrix.sum(axis=1)
-pivot_matrix["GÜNLÜK ORT."] = (pivot_matrix["TOPLAM"] / max(len(sorted_dates), 1)).round(1)
+pivot_matrix["GÜNLÜK ORT."] = (pivot_matrix["TOPLAM"] / effective_business_days).round(1)
 pivot_matrix = pivot_matrix.sort_values("TOPLAM", ascending=False)
 
 total_row = pivot_matrix[sorted_dates + ["TOPLAM"]].sum(axis=0)
-total_row["GÜNLÜK ORT."] = round(total_row["TOPLAM"] / max(len(sorted_dates), 1), 1)
+total_row["GÜNLÜK ORT."] = round(total_row["TOPLAM"] / effective_business_days, 1)
 pivot_with_totals = pd.concat(
     [pivot_matrix, pd.DataFrame(total_row).T.rename(index={0: "GENEL TOPLAM"})]
 )
@@ -1508,7 +1511,7 @@ kurum_grp["Iptal_Orani_%"] = (
     kurum_grp["Iptal_Sayisi"] / kurum_grp["Toplam_Kayit"] * 100
 ).round(2)
 kurum_grp["Gunluk_Aktif_Ort"] = (
-    kurum_grp["Aktif_Islem"] / kurum_grp["Calisilan_Gun"].clip(lower=1)
+    kurum_grp["Aktif_Islem"] / effective_business_days
 ).round(1)
 kurum_grp["Pay_%"] = (
     kurum_grp["Aktif_Islem"] / max(kurum_grp["Aktif_Islem"].sum(), 1) * 100
@@ -1619,6 +1622,7 @@ with st.expander("Kuruma Özel Tek Sayfalık Karne (PDF) Oluştur", expanded=Fal
             kurum_summary=kurum_grp,
             sorted_dates=sorted_dates,
             date_range_str=date_range_label,
+            weekday_day_count=weekday_day_count,
         )
         safe_kurum_slug = re.sub(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]+", "_", scorecard_kurum)[:45]
         st.download_button(
