@@ -632,187 +632,6 @@ def build_pdf_export(
     return buffer.getvalue()
 
 
-def build_matrix_excel_export(matrix_df: pd.DataFrame) -> bytes:
-    """Sadece Kurum x Gün İşlem Matrisini içeren tek sayfalık Excel (.xlsx) çıktısı üretir."""
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        matrix_out = matrix_df.reset_index().rename(columns={"index": "Kurum"})
-        matrix_out.to_excel(writer, sheet_name="Kurum_Gun_Matrisi", index=False)
-        style_worksheet(writer.sheets["Kurum_Gun_Matrisi"], freeze_cell="B2", bold_last_row=True)
-    return output.getvalue()
-
-
-def build_matrix_pdf_export(
-    matrix_df: pd.DataFrame,
-    sorted_dates: list[str],
-    meta_info: dict,
-) -> bytes:
-    """Sadece Kurum x Gün İşlem Matrisini içeren A4 Yatay PDF çıktısı üretir."""
-    font_regular, font_bold = register_pdf_fonts()
-    buffer = io.BytesIO()
-
-    page_w, page_h = landscape(A4)
-    margin = 12 * mm
-    usable_width = page_w - 2 * margin
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=landscape(A4),
-        leftMargin=margin,
-        rightMargin=margin,
-        topMargin=14 * mm,
-        bottomMargin=14 * mm,
-        title="Kurum x Gün Mamografi İşlem Matrisi",
-    )
-
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "MatrixReportTitle",
-        parent=styles["Heading1"],
-        fontName=font_bold,
-        fontSize=13.5,
-        leading=17,
-        textColor=colors.HexColor("#102A43"),
-        spaceAfter=3,
-    )
-    subtitle_style = ParagraphStyle(
-        "MatrixReportSubtitle",
-        parent=styles["Normal"],
-        fontName=font_regular,
-        fontSize=8.5,
-        leading=12,
-        textColor=colors.HexColor("#486581"),
-        spaceAfter=7,
-    )
-    section_style = ParagraphStyle(
-        "MatrixSectionHeader",
-        parent=styles["Heading2"],
-        fontName=font_bold,
-        fontSize=10,
-        leading=13,
-        textColor=colors.HexColor("#1B365D"),
-        spaceBefore=4,
-        spaceAfter=5,
-    )
-    cell_left_style = ParagraphStyle(
-        "MatrixCellLeft",
-        parent=styles["Normal"],
-        fontName=font_regular,
-        fontSize=7.2,
-        leading=8.8,
-        textColor=colors.HexColor("#1F2933"),
-    )
-    cell_bold_left_style = ParagraphStyle(
-        "MatrixCellBoldLeft",
-        parent=styles["Normal"],
-        fontName=font_bold,
-        fontSize=7.2,
-        leading=8.8,
-        textColor=colors.HexColor("#102A43"),
-    )
-
-    elements = []
-    elements.append(
-        Paragraph("KURUM x GÜN MAMOGRAFİ İŞLEM MATRİSİ", title_style)
-    )
-    elements.append(
-        Paragraph(
-            f"Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
-            f"İşlem Kapsamı: <b>{meta_info['status_choice']}</b> &nbsp;|&nbsp; "
-            f"Rapor Oluşturma: <b>{meta_info['generated_at']}</b>",
-            subtitle_style,
-        )
-    )
-
-    chunk_size = 13
-    date_chunks = [
-        sorted_dates[i : i + chunk_size] for i in range(0, len(sorted_dates), chunk_size)
-    ]
-    if not date_chunks:
-        date_chunks = [[]]
-
-    for chunk_idx, date_chunk in enumerate(date_chunks, start=1):
-        is_last_chunk = chunk_idx == len(date_chunks)
-        range_label = f"{date_chunk[0]} – {date_chunk[-1]}" if date_chunk else "-"
-        elements.append(
-            Paragraph(
-                f"Kurum x Gün İşlem Matrisi ({range_label} | Bölüm {chunk_idx}/{len(date_chunks)})",
-                section_style,
-            )
-        )
-
-        short_headers = [d[:5] for d in date_chunk]
-        extra_headers = ["TOPLAM", "G.ORT"] if is_last_chunk else []
-        mat_headers = ["Kurum Adı"] + short_headers + extra_headers
-        mat_rows = [mat_headers]
-
-        for kurum_name, row in matrix_df.iterrows():
-            is_total_row = kurum_name == "GENEL TOPLAM"
-            p_style = cell_bold_left_style if is_total_row else cell_left_style
-            r_cells = [Paragraph(str(kurum_name), p_style)]
-            for d_col in date_chunk:
-                val = int(row[d_col])
-                r_cells.append(str(val) if val > 0 else "-")
-            if is_last_chunk:
-                r_cells.append(f"{int(row['TOPLAM']):,}".replace(",", "."))
-                r_cells.append(f"{row['GÜNLÜK ORT.']:.1f}")
-            mat_rows.append(r_cells)
-
-        num_data_cols = len(date_chunk) + len(extra_headers)
-        kurum_col_w = 88 * mm
-        rem_w = usable_width - kurum_col_w
-        data_col_w = rem_w / max(num_data_cols, 1)
-        col_widths = [kurum_col_w] + [data_col_w] * num_data_cols
-
-        mat_table = Table(mat_rows, colWidths=col_widths, repeatRows=1)
-        mat_style_cmds = [
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B365D")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), font_bold),
-            ("FONTSIZE", (0, 0), (-1, 0), 7),
-            ("FONTNAME", (0, 1), (-1, -2), font_regular),
-            ("FONTSIZE", (0, 1), (-1, -1), 6.8),
-            ("FONTNAME", (0, -1), (-1, -1), font_bold),
-            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#D9E2EC")),
-            ("ALIGN", (0, 0), (0, -1), "LEFT"),
-            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#F8FAFC")]),
-            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.8),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-        ]
-        if is_last_chunk:
-            mat_style_cmds.append(("FONTNAME", (-2, 1), (-1, -1), font_bold))
-            mat_style_cmds.append(("BACKGROUND", (-2, 1), (-1, -2), colors.HexColor("#F0F4F8")))
-
-        mat_table.setStyle(TableStyle(mat_style_cmds))
-        elements.append(mat_table)
-
-        if not is_last_chunk:
-            elements.append(PageBreak())
-
-    def draw_footer(canvas_obj, doc_obj):
-        canvas_obj.saveState()
-        canvas_obj.setFont(font_regular, 7.5)
-        canvas_obj.setFillColor(colors.HexColor("#627D98"))
-        canvas_obj.drawString(
-            margin,
-            8 * mm,
-            "Mamografi İşlem Raporlama Sistemi | Kurum x Gün İşlem Matrisi",
-        )
-        canvas_obj.drawRightString(
-            page_w - margin,
-            8 * mm,
-            f"Sayfa {doc_obj.page}",
-        )
-        canvas_obj.restoreState()
-
-    doc.build(elements, onFirstPage=draw_footer, onLaterPages=draw_footer)
-    return buffer.getvalue()
-
-
 def _create_scorecard_chart(
     inst_daily_df: pd.DataFrame,
     inst_hourly_series: pd.Series,
@@ -893,7 +712,6 @@ def build_kurum_scorecard_pdf(
     kurum_summary: pd.DataFrame,
     sorted_dates: list[str],
     date_range_str: str,
-    weekday_day_count: int,
 ) -> bytes:
     """Seçilen tek bir kurumun günlük performansını, aktif/iptal oranını ve il ortalamasıyla kıyasını içeren 1 sayfalık A4 PDF karne üretir."""
     font_regular, font_bold = register_pdf_fonts()
@@ -961,7 +779,7 @@ def build_kurum_scorecard_pdf(
     inst_cancel_cnt = len(inst_cancelled)
     inst_cancel_rate = (inst_cancel_cnt / inst_total_cnt * 100) if inst_total_cnt > 0 else 0.0
     inst_active_days = int(inst_active["Tarih"].nunique())
-    inst_daily_avg = inst_active_cnt / max(weekday_day_count, 1)
+    inst_daily_avg = (inst_active_cnt / inst_active_days) if inst_active_days > 0 else 0.0
 
     inst_in_hours = int(((inst_active["Saat"] >= 8) & (inst_active["Saat"] < 17)).sum())
     inst_after_17 = int((inst_active["Saat"] >= 17).sum())
@@ -1440,10 +1258,8 @@ cancel_rate = (total_cancelled / total_all * 100) if total_all > 0 else 0.0
 
 unique_kurum_count = df_filtered["Kurum"].nunique()
 unique_day_count = df_filtered["Tarih"].nunique()
-weekday_day_count = len(pd.bdate_range(start_date, end_date))
-effective_business_days = max(weekday_day_count, 1)
 daily_counts_series = df_filtered.groupby("Tarih").size()
-avg_daily = (len(df_filtered) / effective_business_days) if not df_filtered.empty else 0.0
+avg_daily = daily_counts_series.mean() if not daily_counts_series.empty else 0.0
 peak_day = daily_counts_series.idxmax() if not daily_counts_series.empty else None
 peak_day_val = int(daily_counts_series.max()) if not daily_counts_series.empty else 0
 
@@ -1484,11 +1300,11 @@ pivot_matrix = pd.pivot_table(
 )
 pivot_matrix = pivot_matrix.reindex(columns=sorted_dates, fill_value=0)
 pivot_matrix["TOPLAM"] = pivot_matrix.sum(axis=1)
-pivot_matrix["GÜNLÜK ORT."] = (pivot_matrix["TOPLAM"] / effective_business_days).round(1)
+pivot_matrix["GÜNLÜK ORT."] = (pivot_matrix["TOPLAM"] / max(len(sorted_dates), 1)).round(1)
 pivot_matrix = pivot_matrix.sort_values("TOPLAM", ascending=False)
 
 total_row = pivot_matrix[sorted_dates + ["TOPLAM"]].sum(axis=0)
-total_row["GÜNLÜK ORT."] = round(total_row["TOPLAM"] / effective_business_days, 1)
+total_row["GÜNLÜK ORT."] = round(total_row["TOPLAM"] / max(len(sorted_dates), 1), 1)
 pivot_with_totals = pd.concat(
     [pivot_matrix, pd.DataFrame(total_row).T.rename(index={0: "GENEL TOPLAM"})]
 )
@@ -1511,7 +1327,7 @@ kurum_grp["Iptal_Orani_%"] = (
     kurum_grp["Iptal_Sayisi"] / kurum_grp["Toplam_Kayit"] * 100
 ).round(2)
 kurum_grp["Gunluk_Aktif_Ort"] = (
-    kurum_grp["Aktif_Islem"] / effective_business_days
+    kurum_grp["Aktif_Islem"] / kurum_grp["Calisilan_Gun"].clip(lower=1)
 ).round(1)
 kurum_grp["Pay_%"] = (
     kurum_grp["Aktif_Islem"] / max(kurum_grp["Aktif_Islem"].sum(), 1) * 100
@@ -1622,7 +1438,6 @@ with st.expander("Kuruma Özel Tek Sayfalık Karne (PDF) Oluştur", expanded=Fal
             kurum_summary=kurum_grp,
             sorted_dates=sorted_dates,
             date_range_str=date_range_label,
-            weekday_day_count=weekday_day_count,
         )
         safe_kurum_slug = re.sub(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]+", "_", scorecard_kurum)[:45]
         st.download_button(
@@ -1660,30 +1475,6 @@ with tab1:
         mask = display_pivot.index.str.contains(kurum_search.strip(), case=False, na=False)
         mask[-1] = True
         display_pivot = display_pivot[mask]
-
-    mat_excel_bytes = build_matrix_excel_export(display_pivot)
-    mat_pdf_bytes = build_matrix_pdf_export(display_pivot, sorted_dates, pdf_meta)
-
-    mat_dl1, mat_dl2, _ = st.columns([1.3, 1.3, 3.4])
-    with mat_dl1:
-        st.download_button(
-            label="Kurum x Gün Matrisi İndir (.xlsx)",
-            data=mat_excel_bytes,
-            file_name=f"Kurum_Gun_Matrisi_{timestamp_str}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
-            use_container_width=True,
-            key="dl_matrix_xlsx",
-        )
-    with mat_dl2:
-        st.download_button(
-            label="Kurum x Gün Matrisi İndir (.pdf)",
-            data=mat_pdf_bytes,
-            file_name=f"Kurum_Gun_Matrisi_{timestamp_str}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-            key="dl_matrix_pdf",
-        )
 
     if use_heatmap and len(display_pivot) > 1:
         styled_pivot = (
