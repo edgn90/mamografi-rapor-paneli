@@ -14,6 +14,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
@@ -917,6 +918,33 @@ def build_kurum_scorecard_pdf(
         leading=10.5,
         textColor=colors.HexColor("#1F2933"),
     )
+    kpi_hdr_style = ParagraphStyle(
+        "CardKpiHdr",
+        parent=styles["Normal"],
+        fontName=font_bold,
+        fontSize=6.8,
+        leading=8.5,
+        textColor=colors.white,
+        alignment=TA_CENTER,
+    )
+    comp_hdr_left_style = ParagraphStyle(
+        "CardCompHdrLeft",
+        parent=styles["Normal"],
+        fontName=font_bold,
+        fontSize=7.2,
+        leading=9.2,
+        textColor=colors.white,
+        alignment=TA_LEFT,
+    )
+    comp_hdr_right_style = ParagraphStyle(
+        "CardCompHdrRight",
+        parent=styles["Normal"],
+        fontName=font_bold,
+        fontSize=7.2,
+        leading=9.2,
+        textColor=colors.white,
+        alignment=TA_RIGHT,
+    )
 
     # Kurum ve İl Geneli Metrik Hesaplamaları
     inst_all = base_filtered[base_filtered["Kurum"] == selected_kurum].copy()
@@ -1009,12 +1037,12 @@ def build_kurum_scorecard_pdf(
     # 2. 6'lı KPI Özeti
     kpi_rows = [
         [
-            "Aktif İşlem (İl Sırası)",
-            "İl Toplam Payı",
-            "Günlük Ort. İşlem",
-            "İptal Sayısı / Oranı",
-            "Mesai İçi (08–17)",
-            "17:00+ Ek Mesai",
+            Paragraph("Aktif İşlem (İl Sırası)", kpi_hdr_style),
+            Paragraph("İl Toplam Payı", kpi_hdr_style),
+            Paragraph("Günlük Ort. İşlem", kpi_hdr_style),
+            Paragraph("İptal Sayısı / Oranı", kpi_hdr_style),
+            Paragraph("Mesai İçi (08–17)", kpi_hdr_style),
+            Paragraph("17:00+ Ek Mesai", kpi_hdr_style),
         ],
         [
             f"{inst_active_cnt:,}".replace(",", ".") + f"  (#{inst_rank}/{total_kurum_cnt})",
@@ -1066,11 +1094,11 @@ def build_kurum_scorecard_pdf(
 
     comp_rows = [
         [
-            "Performans Göstergesi",
-            "Seçili Kurum",
-            f"{kurum_type} Ort.",
-            "İl Kurum Ort.",
-            "İl Ortalamasına Göre Fark",
+            Paragraph("Performans Göstergesi", comp_hdr_left_style),
+            Paragraph("Seçili Kurum", comp_hdr_right_style),
+            Paragraph(f"{kurum_type} Ort.", comp_hdr_right_style),
+            Paragraph("İl Kurum Ort.", comp_hdr_right_style),
+            Paragraph("İl Ortalamasına Göre Fark", comp_hdr_right_style),
         ],
         [
             "Dönem Toplam Aktif İşlem Sayısı",
@@ -1102,23 +1130,9 @@ def build_kurum_scorecard_pdf(
         ],
     ]
 
-    if "Hasta Yaşı" in base_filtered.columns and inst_active["Hasta Yaşı"].notna().any():
-        inst_age = float(inst_active["Hasta Yaşı"].mean())
-        peer_age = float(peer_active_records["Hasta Yaşı"].mean()) if peer_active_records["Hasta Yaşı"].notna().any() else inst_age
-        prov_age = float(prov_active_all["Hasta Yaşı"].mean()) if prov_active_all["Hasta Yaşı"].notna().any() else inst_age
-        comp_rows.append(
-            [
-                "Ortalama Tarama Yaşı (Yıl)",
-                f"{inst_age:.1f}",
-                f"{peer_age:.1f}",
-                f"{prov_age:.1f}",
-                f"{inst_age - prov_age:+.1f} yıl",
-            ]
-        )
-
     comp_tbl = Table(
         comp_rows,
-        colWidths=[68 * mm, 26 * mm, 32 * mm, 28 * mm, 32 * mm],
+        colWidths=[65 * mm, 25 * mm, 35 * mm, 27 * mm, 34 * mm],
     )
     comp_tbl.setStyle(
         TableStyle(
@@ -1135,8 +1149,8 @@ def build_kurum_scorecard_pdf(
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
                 ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.8),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
                 ("LEFTPADDING", (0, 0), (-1, -1), 4),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 4),
             ]
