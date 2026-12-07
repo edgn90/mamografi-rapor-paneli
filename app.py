@@ -63,6 +63,21 @@ TURKISH_DAYS = {
     6: "Pazar",
 }
 
+TURKISH_MONTHS = {
+    1: "Ocak",
+    2: "Şubat",
+    3: "Mart",
+    4: "Nisan",
+    5: "Mayıs",
+    6: "Haziran",
+    7: "Temmuz",
+    8: "Ağustos",
+    9: "Eylül",
+    10: "Ekim",
+    11: "Kasım",
+    12: "Aralık",
+}
+
 SHIFT_IN_HOURS = "Mesai İçi (08:00–17:00)"
 SHIFT_AFTER_17 = "17:00 Sonrası (Ek Mesai / Esnek Çalışma)"
 SHIFT_BEFORE_8 = "08:00 Öncesi (Mesai Dışı)"
@@ -118,6 +133,140 @@ def classify_shift(hour: int) -> str:
     if hour >= 17:
         return SHIFT_AFTER_17
     return SHIFT_BEFORE_8
+
+
+def _to_tr_title(text: str) -> str:
+    acronyms = {"SHM", "KETEM", "EAH", "DH", "TSM", "ASM", "İSM"}
+    lower_words = {"ve", "ile"}
+    words = text.split()
+    out = []
+    for idx, w in enumerate(words):
+        up = w.replace("i", "İ").replace("ı", "I").upper()
+        if up in acronyms:
+            out.append(up)
+        elif re.match(r"^\d+\.?$", w):
+            out.append(w)
+        elif idx > 0 and up.lower() in lower_words:
+            out.append(up.lower())
+        else:
+            parts = w.split("-")
+            titled_parts = []
+            for p_idx, p in enumerate(parts):
+                if not p:
+                    continue
+                if p_idx > 0 and p in {"İ", "I"}:
+                    titled_parts.append("i" if p == "İ" else "ı")
+                else:
+                    first = p[0].replace("i", "İ").replace("ı", "I").upper()
+                    rest = p[1:].replace("İ", "i").replace("I", "ı").lower()
+                    titled_parts.append(first + rest)
+            out.append("-".join(titled_parts))
+    return " ".join(out)
+
+
+def format_short_kurum_name(raw_name: str) -> str:
+    """Uzun resmi kurum adlarını tebrik mesajı için kısa ve anlaşılır biçime dönüştürür."""
+    s = re.sub(r"\s+", " ", str(raw_name)).strip()
+    up = s.replace("i", "İ").replace("ı", "I").upper()
+
+    m = re.match(r"^İSTANBUL\s+(.+?)\s+İLÇE\s+SAĞLIK\s+MÜDÜRLÜĞÜ[İI]?\s*(.*)$", up)
+    if m:
+        ilce = m.group(1).strip()
+        sub = m.group(2).strip()
+        if not sub:
+            return _to_tr_title(ilce)
+
+        if "KANSER ERKEN TEŞHİS" in sub or "KETEM" in sub:
+            sub_clean = re.sub(
+                r"KANSER\s+ERKEN\s+TEŞHİS[\s,]*TARAMA\s+(VE\s+)?EĞİTİM\s*(MERKEZİ\s*)?(BİRİMİ)?",
+                "",
+                sub,
+            )
+            sub_clean = re.sub(r"KANSER\s+ERKEN\s+TEŞHİS\s+VE\s+TARAMA\s+BİRİMİ", "", sub_clean)
+            sub_clean = re.sub(r"\bKETEM\b", "", sub_clean).strip(" ,-")
+            if not sub_clean or sub_clean == ilce:
+                return f"{_to_tr_title(ilce)} KETEM"
+            return f"{_to_tr_title(ilce)} {_to_tr_title(sub_clean)} KETEM"
+
+        if "SAĞLIKLI HAYAT" in sub or "SHM" in sub:
+            sub_clean = re.sub(r"SAĞLIKLI\s+HAYAT\s+(MERKEZİ|BİRİMİ)", "", sub)
+            sub_clean = re.sub(r"\bSHM\b", "", sub_clean).strip(" ,-")
+            sub_clean = re.sub(r"(\d+)\.([A-ZÇĞİÖŞÜ])", r"\1. \2", sub_clean)
+            if not sub_clean or sub_clean == ilce:
+                return f"{_to_tr_title(ilce)} SHM"
+            return f"{_to_tr_title(ilce)} {_to_tr_title(sub_clean)} SHM"
+
+        return f"{_to_tr_title(ilce)} {_to_tr_title(sub)}"
+
+    s_hosp = re.sub(r"^T\.C\.\s*SAĞLIK\s+BAKANLIĞI\s+", "", up)
+    if not s_hosp.startswith("İSTANBUL EĞİTİM"):
+        s_hosp = re.sub(r"^İSTANBUL\s+", "", s_hosp)
+    s_hosp = re.sub(r"EĞİTİM\s+VE\s+ARAŞTIRMA\s+HASTANESİ", "EAH", s_hosp)
+    s_hosp = re.sub(r"DEVLET\s+HASTANESİ", "DH", s_hosp)
+    s_hosp = re.sub(r"ŞEHİR\s+HASTANESİ", "Şehir Hastanesi", s_hosp)
+    s_hosp = re.sub(r"EK\s+HİZMET\s+B\.?", "Ek Hizmet Binası", s_hosp)
+    return _to_tr_title(s_hosp)
+
+
+def format_tr_date_range_text(start_d, end_d) -> str:
+    """Tarih aralığını '30 Kasım – 5 Aralık' biçiminde metne dönüştürür."""
+    s_str = f"{start_d.day} {TURKISH_MONTHS[start_d.month]}"
+    e_str = f"{end_d.day} {TURKISH_MONTHS[end_d.month]}"
+    if start_d == end_d:
+        if start_d.year != end_d.year:
+            return f"{s_str} {start_d.year}"
+        return s_str
+    if start_d.year != end_d.year:
+        return f"{s_str} {start_d.year} – {e_str} {end_d.year}"
+    return f"{s_str} – {e_str}"
+
+
+def build_congrats_message(
+    pivot_df: pd.DataFrame,
+    start_d,
+    end_d,
+    total_threshold: int,
+    use_short_names: bool = True,
+) -> tuple[str, pd.DataFrame]:
+    """Belirlenen toplam/günlük ortalama eşiğini geçen kurumlar için tebrik mesajı üretir."""
+    inst_rows = pivot_df[pivot_df.index != "GENEL TOPLAM"].copy()
+    qualifying = inst_rows[inst_rows["TOPLAM"] >= total_threshold].sort_values(
+        "TOPLAM", ascending=False
+    )
+
+    date_text = format_tr_date_range_text(start_d, end_d)
+    if start_d == end_d:
+        header = (
+            f"📌{date_text} tarihinde {total_threshold} ve üzeri mamografi çekimi "
+            f"gerçekleştiren kurumlarımızı tebrik ediyoruz."
+        )
+    else:
+        header = (
+            f"📌{date_text} tarihleri arasında {total_threshold} ve üzeri mamografi çekimi "
+            f"gerçekleştiren kurumlarımızı tebrik ediyoruz."
+        )
+
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [header, ""]
+    records = []
+
+    for idx, (kurum_raw, row) in enumerate(qualifying.iterrows()):
+        medal = medals[idx] if idx < 3 else "🎖️"
+        display_name = format_short_kurum_name(kurum_raw) if use_short_names else str(kurum_raw)
+        count_val = int(row["TOPLAM"])
+        count_str = f"{count_val:,}".replace(",", ".")
+        lines.append(f"{medal} {display_name} – {count_str}")
+        records.append(
+            {
+                "Sıra": idx + 1,
+                "Kurum": display_name,
+                "Tam Kurum Adı": str(kurum_raw),
+                "Dönem Toplamı": count_val,
+            }
+        )
+
+    message_text = "\n".join(lines)
+    return message_text, pd.DataFrame(records)
 
 
 @st.cache_data(show_spinner=False)
@@ -1419,6 +1568,75 @@ with dl_col2:
         mime="application/pdf",
         use_container_width=True,
     )
+
+# --- TEBRİK MESAJI OLUŞTURUCU (GÜNLÜK ORT. 36+) ---
+with st.expander("Tebrik Mesajı Oluştur (Günlük Ortalama 36+)", expanded=True):
+    all_range_days = pd.date_range(start_date, end_date)
+    default_workdays = int(sum(1 for d in all_range_days if d.weekday() < 5))
+    if default_workdays <= 0:
+        default_workdays = max(len(sorted_dates), 1)
+
+    cg_col1, cg_col2, cg_col3 = st.columns([1.1, 1.1, 1.8])
+    with cg_col1:
+        daily_avg_threshold = st.number_input(
+            "Günlük Ortalama Eşiği",
+            min_value=1,
+            value=36,
+            step=1,
+            key="congrats_daily_avg_threshold",
+            help="Günlük ortalama bu değere eşit veya üzerinde olan kurumlar listelenir (Örn: 36).",
+        )
+    with cg_col2:
+        period_days_for_msg = st.number_input(
+            "Dönem İş Günü Sayısı",
+            min_value=1,
+            value=default_workdays,
+            step=1,
+            key="congrats_period_days",
+            help="Toplam eşik = Günlük Ortalama Eşiği × Dönem İş Günü Sayısı (Örn: 36 × 5 = 180).",
+        )
+    with cg_col3:
+        name_format_choice = st.radio(
+            "Kurum Adı Biçimi",
+            options=["Kısa Kurum Adı (Örn: Pendik Merkez SHM)", "Tam Kurum Adı"],
+            index=0,
+            horizontal=True,
+            key="congrats_name_format",
+        )
+
+    computed_total_threshold = int(daily_avg_threshold * period_days_for_msg)
+    congrats_msg, congrats_df = build_congrats_message(
+        pivot_df=pivot_with_totals,
+        start_d=start_date,
+        end_d=end_date,
+        total_threshold=computed_total_threshold,
+        use_short_names=name_format_choice.startswith("Kısa"),
+    )
+
+    if congrats_df.empty:
+        st.info(
+            f"Seçili filtrelerde günlük ortalama {daily_avg_threshold} "
+            f"(dönem toplamı {computed_total_threshold} ve üzeri) eşiğini geçen kurum bulunmamaktadır."
+        )
+    else:
+        congrats_df["Günlük Ortalama"] = (
+            congrats_df["Dönem Toplamı"] / max(int(period_days_for_msg), 1)
+        ).round(1)
+        msg_col, tbl_col = st.columns([1.45, 1.15])
+        with msg_col:
+            st.caption(
+                f"Toplam **{len(congrats_df)} kurum** ({computed_total_threshold} ve üzeri çekim / "
+                f"günlük ort. ≥ {daily_avg_threshold}) listelendi. Sağ üst köşedeki kopyala simgesiyle doğrudan paylaşabilirsiniz:"
+            )
+            st.code(congrats_msg, language=None)
+        with tbl_col:
+            st.caption("Tebrik Listesi Detayı")
+            st.dataframe(
+                congrats_df[["Sıra", "Kurum", "Dönem Toplamı", "Günlük Ortalama"]],
+                use_container_width=True,
+                hide_index=True,
+                height=240,
+            )
 
 # --- KURUMA ÖZEL TEK SAYFALIK KARNE (PDF) ---
 with st.expander("Kuruma Özel Tek Sayfalık Karne (PDF) Oluştur", expanded=False):
