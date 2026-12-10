@@ -83,6 +83,73 @@ SHIFT_IN_HOURS = "Mesai İçi (08:00–17:00)"
 SHIFT_AFTER_17 = "17:00 Sonrası (Ek Mesai / Esnek Çalışma)"
 SHIFT_BEFORE_8 = "08:00 Öncesi (Mesai Dışı)"
 
+ISTANBUL_DISTRICTS = [
+    "ADALAR",
+    "ARNAVUTKÖY",
+    "ATAŞEHİR",
+    "AVCILAR",
+    "BAĞCILAR",
+    "BAHÇELİEVLER",
+    "BAKIRKÖY",
+    "BAŞAKŞEHİR",
+    "BAYRAMPAŞA",
+    "BEŞİKTAŞ",
+    "BEYKOZ",
+    "BEYLİKDÜZÜ",
+    "BEYOĞLU",
+    "BÜYÜKÇEKMECE",
+    "ÇATALCA",
+    "ÇEKMEKÖY",
+    "ESENLER",
+    "ESENYURT",
+    "EYÜPSULTAN",
+    "FATİH",
+    "GAZİOSMANPAŞA",
+    "GÜNGÖREN",
+    "KADIKÖY",
+    "KAĞITHANE",
+    "KARTAL",
+    "KÜÇÜKÇEKMECE",
+    "MALTEPE",
+    "PENDİK",
+    "SANCAKTEPE",
+    "SARIYER",
+    "SİLİVRİ",
+    "SULTANBEYLİ",
+    "SULTANGAZİ",
+    "ŞİLE",
+    "ŞİŞLİ",
+    "TUZLA",
+    "ÜMRANİYE",
+    "ÜSKÜDAR",
+    "ZEYTİNBURNU",
+]
+
+_SORTED_DISTRICTS = sorted(ISTANBUL_DISTRICTS, key=len, reverse=True)
+
+HOSPITAL_DISTRICT_FALLBACKS = [
+    ("CEMİL TAŞCIOĞLU", "Şişli"),
+    ("OKMEYDANI", "Şişli"),
+    ("SÜLEYMAN YALÇIN", "Kadıköy"),
+    ("GÖZTEPE", "Kadıköy"),
+    ("ERENKÖY", "Kadıköy"),
+    ("HAYDARPAŞA", "Üsküdar"),
+    ("SİYAMİ ERSEK", "Üsküdar"),
+    ("ZEYNEP KAMİL", "Üsküdar"),
+    ("KANUNİ SULTAN SÜLEYMAN", "Küçükçekmece"),
+    ("MEHMET AKİF ERSOY", "Küçükçekmece"),
+    ("YEDİKULE", "Zeytinburnu"),
+    ("SÜREYYAPAŞA", "Maltepe"),
+    ("SAMATYA", "Fatih"),
+    ("İSTANBUL EĞİTİM VE ARAŞTIRMA", "Fatih"),
+    ("HASEKİ", "Fatih"),
+    ("BALTALİMANI", "Sarıyer"),
+    ("İSTİNYE", "Sarıyer"),
+    ("LÜTFİYE NURİ BURAT", "Sultangazi"),
+    ("YAKACIK", "Kartal"),
+    ("TAKSİM", "Beyoğlu"),
+]
+
 
 def register_pdf_fonts() -> tuple[str, str]:
     """Türkçe karakterleri destekleyen DejaVuSans fontlarını kaydeder."""
@@ -106,6 +173,39 @@ def normalize_text(series: pd.Series) -> pd.Series:
         .astype(str)
         .apply(lambda x: re.sub(r"\s+", " ", x).strip())
     )
+
+
+def _to_tr_title_district(text: str) -> str:
+    first = text[0].replace("i", "İ").replace("ı", "I").upper()
+    rest = text[1:].replace("İ", "i").replace("I", "ı").lower()
+    return first + rest
+
+
+def extract_district(kurum_name: str) -> str:
+    """Kurum adından İstanbul ilçesini ayrıştırır."""
+    up = str(kurum_name).replace("i", "İ").replace("ı", "I").upper()
+    up = re.sub(r"\s+", " ", up).strip()
+
+    m = re.match(r"^İSTANBUL\s+([A-ZÇĞİÖŞÜ]+)\s+İLÇE\s+SAĞLIK\s+MÜDÜRLÜĞÜ", up)
+    if m:
+        raw_ilce = m.group(1)
+        if raw_ilce == "EYÜP":
+            return "Eyüpsultan"
+        if raw_ilce in ISTANBUL_DISTRICTS:
+            return _to_tr_title_district(raw_ilce)
+
+    for dist in _SORTED_DISTRICTS:
+        if re.search(rf"(?<![A-ZÇĞİÖŞÜ]){re.escape(dist)}(?![A-ZÇĞİÖŞÜ])", up):
+            return _to_tr_title_district(dist)
+
+    if re.search(r"(?<![A-ZÇĞİÖŞÜ])EYÜP(?![A-ZÇĞİÖŞÜ])", up):
+        return "Eyüpsultan"
+
+    for kw, dist_label in HOSPITAL_DISTRICT_FALLBACKS:
+        if kw in up:
+            return dist_label
+
+    return "İl Geneli / Belirtilmemiş"
 
 
 def classify_institution(name: str) -> str:
@@ -316,6 +416,7 @@ def load_and_clean_files(
     df["Mesai Dilimi"] = df["Saat"].apply(classify_shift)
     df["Durum"] = df["İptal Tarihi"].isna().map({True: "Aktif", False: "İptal"})
     df["Kurum Tipi"] = df["Kurum"].apply(classify_institution)
+    df["İlçe"] = df["Kurum"].apply(extract_district)
 
     if "Hasta Yaşı" in df.columns:
         df["Hasta Yaşı"] = pd.to_numeric(df["Hasta Yaşı"], errors="coerce")
@@ -376,6 +477,197 @@ def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) ->
             if len(val) > max_len:
                 max_len = len(val)
         ws.column_dimensions[col_letter].width = min(max(max_len + 3, 11), 54)
+
+
+def prepare_ilce_export_df(ilce_summary: pd.DataFrame) -> pd.DataFrame:
+    df_out = ilce_summary.rename(
+        columns={
+            "Kurum_Sayisi": "Kurum Sayısı",
+            "Toplam_Kayit": "Toplam Kayıt",
+            "Aktif_Islem": "Aktif İşlem",
+            "Iptal_Sayisi": "İptal Sayısı",
+            "Iptal_Orani_%": "İptal Oranı (%)",
+            "Calisilan_Gun": "Aktif Gün",
+            "Gunluk_Aktif_Ort": "Günlük Ort. Aktif",
+            "Ek_Mesai_17_Sonrasi": "17:00+ Ek Mesai",
+            "Pay_%": "Toplam Pay (%)",
+        }
+    ).copy()
+
+    tot_kurum = int(df_out["Kurum Sayısı"].sum())
+    tot_kayit = int(df_out["Toplam Kayıt"].sum())
+    tot_aktif = int(df_out["Aktif İşlem"].sum())
+    tot_iptal = int(df_out["İptal Sayısı"].sum())
+    tot_iptal_orani = round((tot_iptal / tot_kayit * 100), 2) if tot_kayit > 0 else 0.0
+    max_gun = int(df_out["Aktif Gün"].max()) if not df_out.empty else 0
+    tot_gunluk_ort = round((tot_aktif / max_gun), 1) if max_gun > 0 else 0.0
+    tot_ek_mesai = int(df_out["17:00+ Ek Mesai"].sum())
+    tot_pay = round(float(df_out["Toplam Pay (%)"].sum()), 2)
+
+    total_row = pd.DataFrame(
+        [
+            {
+                "İlçe": "GENEL TOPLAM",
+                "Kurum Sayısı": tot_kurum,
+                "Toplam Kayıt": tot_kayit,
+                "Aktif İşlem": tot_aktif,
+                "İptal Sayısı": tot_iptal,
+                "İptal Oranı (%)": tot_iptal_orani,
+                "Aktif Gün": max_gun,
+                "Günlük Ort. Aktif": tot_gunluk_ort,
+                "17:00+ Ek Mesai": tot_ek_mesai,
+                "Toplam Pay (%)": tot_pay,
+            }
+        ]
+    )
+    return pd.concat([df_out, total_row], ignore_index=True)
+
+
+def build_ilce_excel_export(ilce_summary: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    export_df = prepare_ilce_export_df(ilce_summary)
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        export_df.to_excel(writer, sheet_name="Ilce_Bazli_Ozet", index=False)
+        style_worksheet(writer.sheets["Ilce_Bazli_Ozet"], freeze_cell="B2", bold_last_row=True)
+    return output.getvalue()
+
+
+def build_ilce_pdf_export(ilce_summary: pd.DataFrame, meta_info: dict) -> bytes:
+    font_regular, font_bold = register_pdf_fonts()
+    buffer = io.BytesIO()
+
+    page_w, page_h = landscape(A4)
+    margin = 12 * mm
+
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        leftMargin=margin,
+        rightMargin=margin,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title="İlçe Bazlı Mamografi İşlem Özeti",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "IlceReportTitle",
+        parent=styles["Heading1"],
+        fontName=font_bold,
+        fontSize=14,
+        leading=18,
+        textColor=colors.HexColor("#102A43"),
+        spaceAfter=4,
+    )
+    subtitle_style = ParagraphStyle(
+        "IlceReportSubtitle",
+        parent=styles["Normal"],
+        fontName=font_regular,
+        fontSize=8.5,
+        leading=12,
+        textColor=colors.HexColor("#486581"),
+        spaceAfter=8,
+    )
+
+    elements = [
+        Paragraph("MAMOGRAFİ İŞLEM SAYILARI — İLÇE BAZLI ÖZET RAPORU", title_style),
+        Paragraph(
+            f"Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
+            f"Aktif İlçe Sayısı: <b>{len(ilce_summary)}</b> &nbsp;|&nbsp; "
+            f"Rapor Oluşturma: <b>{meta_info['generated_at']}</b>",
+            subtitle_style,
+        ),
+    ]
+
+    export_df = prepare_ilce_export_df(ilce_summary)
+    headers = [
+        "Sıra",
+        "İlçe",
+        "Kurum Sayısı",
+        "Aktif İşlem",
+        "İptal Sayısı",
+        "Toplam Kayıt",
+        "İptal (%)",
+        "Aktif Gün",
+        "Günlük Ort.",
+        "17:00+ Ek Mesai",
+        "Pay (%)",
+    ]
+    rows = [headers]
+
+    for idx, (_, row) in enumerate(export_df.iterrows(), start=1):
+        is_total = row["İlçe"] == "GENEL TOPLAM"
+        rows.append(
+            [
+                "-" if is_total else str(idx),
+                str(row["İlçe"]),
+                str(int(row["Kurum Sayısı"])),
+                f"{int(row['Aktif İşlem']):,}".replace(",", "."),
+                f"{int(row['İptal Sayısı']):,}".replace(",", "."),
+                f"{int(row['Toplam Kayıt']):,}".replace(",", "."),
+                f"%{row['İptal Oranı (%)']:.2f}",
+                str(int(row["Aktif Gün"])),
+                f"{row['Günlük Ort. Aktif']:.1f}",
+                f"{int(row['17:00+ Ek Mesai']):,}".replace(",", "."),
+                f"%{row['Toplam Pay (%)']:.2f}",
+            ]
+        )
+
+    col_widths = [
+        13 * mm,  # Sıra
+        44 * mm,  # İlçe
+        23 * mm,  # Kurum Sayısı
+        26 * mm,  # Aktif İşlem
+        23 * mm,  # İptal Sayısı
+        26 * mm,  # Toplam Kayıt
+        21 * mm,  # İptal (%)
+        21 * mm,  # Aktif Gün
+        23 * mm,  # Günlük Ort.
+        28 * mm,  # 17:00+ Ek Mesai
+        25 * mm,  # Pay (%)
+    ]
+    tbl = Table(rows, colWidths=col_widths, repeatRows=1)
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B365D")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), font_bold),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.8),
+                ("FONTNAME", (0, 1), (-1, -2), font_regular),
+                ("FONTSIZE", (0, 1), (-1, -1), 7.6),
+                ("FONTNAME", (0, -1), (-1, -1), font_bold),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#D9E2EC")),
+                ("TEXTCOLOR", (0, -1), (-1, -1), colors.HexColor("#102A43")),
+                ("ALIGN", (0, 0), (0, -1), "CENTER"),
+                ("ALIGN", (1, 0), (1, -1), "LEFT"),
+                ("ALIGN", (2, 0), (-1, -1), "RIGHT"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    elements.append(tbl)
+
+    def draw_footer(canvas_obj, doc_obj):
+        canvas_obj.saveState()
+        canvas_obj.setFont(font_regular, 7.5)
+        canvas_obj.setFillColor(colors.HexColor("#627D98"))
+        canvas_obj.drawString(
+            margin,
+            8 * mm,
+            "Mamografi İşlem Raporlama Sistemi | İlçe Bazlı İstatistiksel Özet Çıktısı",
+        )
+        canvas_obj.drawRightString(page_w - margin, 8 * mm, f"Sayfa {doc_obj.page}")
+        canvas_obj.restoreState()
+
+    doc.build(elements, onFirstPage=draw_footer, onLaterPages=draw_footer)
+    return buffer.getvalue()
 
 
 def build_excel_export(
@@ -1369,6 +1661,37 @@ def main():
     if "Ort_Hasta_Yasi" in kurum_summary.columns:
         kurum_summary["Ort_Hasta_Yasi"] = kurum_summary["Ort_Hasta_Yasi"].round(1)
 
+    # İlçe Bazlı Özet Tablosu
+    ilce_summary = (
+        base_filtered.groupby("İlçe", as_index=False)
+        .agg(
+            Kurum_Sayisi=("Kurum", "nunique"),
+            Toplam_Kayit=("Erişim Numarası", "count"),
+            Aktif_Islem=("Durum", lambda s: (s == "Aktif").sum()),
+            Iptal_Sayisi=("Durum", lambda s: (s == "İptal").sum()),
+            Calisilan_Gun=("Tarih", "nunique"),
+            Ek_Mesai_17_Sonrasi=(
+                "Erişim Numarası",
+                lambda s: (
+                    (base_filtered.loc[s.index, "Durum"] == "Aktif")
+                    & (base_filtered.loc[s.index, "Saat"] >= 17)
+                ).sum(),
+            ),
+        )
+        .sort_values(by=["Aktif_Islem", "Toplam_Kayit"], ascending=[False, False])
+    )
+    ilce_summary["Iptal_Orani_%"] = (
+        ilce_summary["Iptal_Sayisi"] / ilce_summary["Toplam_Kayit"].replace(0, 1) * 100
+    ).round(2)
+    ilce_summary["Gunluk_Aktif_Ort"] = (
+        ilce_summary["Aktif_Islem"] / ilce_summary["Calisilan_Gun"].replace(0, 1)
+    ).round(1)
+    ilce_summary["Pay_%"] = (
+        (ilce_summary["Aktif_Islem"] / total_active_all * 100).round(2)
+        if total_active_all > 0
+        else 0.0
+    )
+
     # Gün Bazlı Özet Tablosu
     daily_summary = (
         base_filtered.groupby(["Tarih", "Gün Adı"], as_index=False)
@@ -1468,10 +1791,11 @@ def main():
             use_container_width=True,
         )
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
+    tab1, tab2, tab_ilce, tab3, tab4, tab5, tab6, tab7 = st.tabs(
         [
             "Kurum x Gün Matrisi",
             "Kurum Performans Özeti",
+            "İlçe Bazlı Özet",
             "Günlük Trend ve Dağılım",
             "Mesai ve 17:00+ Ek Mesai",
             "Kurum Türü Karşılaştırması",
@@ -1528,6 +1852,55 @@ def main():
         fig_kurum.update_traces(textposition="outside")
         fig_kurum.update_layout(height=max(420, top_n * 24), margin=dict(l=10, r=40, t=50, b=20))
         st.plotly_chart(fig_kurum, use_container_width=True)
+
+    with tab_ilce:
+        st.subheader("İlçe Bazlı Mamografi İşlem Özeti")
+        st.caption(
+            f"Tarih Aralığı: {date_range_str} | Toplam {len(ilce_summary)} ilçe / bölge listelenmektedir."
+        )
+
+        ilce_excel_bytes = build_ilce_excel_export(ilce_summary)
+        ilce_pdf_bytes = build_ilce_pdf_export(ilce_summary, pdf_meta)
+
+        ilce_dl1, ilce_dl2 = st.columns(2)
+        with ilce_dl1:
+            st.download_button(
+                label="İlçe Bazlı Özeti Excel İndir (.xlsx)",
+                data=ilce_excel_bytes,
+                file_name=f"Ilce_Bazli_Mamografi_Ozeti_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
+        with ilce_dl2:
+            st.download_button(
+                label="İlçe Bazlı Özeti PDF İndir (.pdf)",
+                data=ilce_pdf_bytes,
+                file_name=f"Ilce_Bazli_Mamografi_Ozeti_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+
+        ilce_display = prepare_ilce_export_df(ilce_summary)
+        st.dataframe(ilce_display, use_container_width=True, height=540, hide_index=True)
+
+        ilce_chart_df = ilce_summary.sort_values(by="Aktif_Islem", ascending=True)
+        fig_ilce = px.bar(
+            ilce_chart_df,
+            x="Aktif_Islem",
+            y="İlçe",
+            orientation="h",
+            text="Aktif_Islem",
+            title="İlçelere Göre Toplam Aktif Mamografi İşlem Sayısı",
+            labels={"Aktif_Islem": "Aktif İşlem Sayısı", "İlçe": ""},
+            color_discrete_sequence=["#1B365D"],
+        )
+        fig_ilce.update_traces(textposition="outside")
+        fig_ilce.update_layout(
+            height=max(420, len(ilce_chart_df) * 23),
+            margin=dict(l=10, r=40, t=50, b=20),
+        )
+        st.plotly_chart(fig_ilce, use_container_width=True)
 
     with tab3:
         st.subheader("Gün Bazlı İşlem Trendi ve Haftanın Günlerine Göre Yoğunluk")
