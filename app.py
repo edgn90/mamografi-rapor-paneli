@@ -1233,7 +1233,6 @@ def build_kurum_scorecard_pdf(
     kurum_type = str(kurum_row_match["Kurum Tipi"].iloc[0]) if not kurum_row_match.empty else "-"
     rank_list = kurum_summary["Kurum"].tolist()
     inst_rank = (rank_list.index(selected_kurum) + 1) if selected_kurum in rank_list else "-"
-    total_kurum_cnt = len(rank_list)
 
     elements = []
 
@@ -1269,7 +1268,7 @@ def build_kurum_scorecard_pdf(
     elements.append(banner_table)
     elements.append(Spacer(1, 3.5 * mm))
 
-    # 2. 6'lı KPI Özeti (İl sıralaması dahil, il ortalaması/payı hariç)
+    # 2. 6'lı KPI Özeti (İl sıralamasında yalnızca kurum sırası yer alır)
     kpi_rows = [
         [
             Paragraph("Toplam Aktif İşlem", kpi_hdr_style),
@@ -1281,7 +1280,7 @@ def build_kurum_scorecard_pdf(
         ],
         [
             f"{inst_active_cnt:,}".replace(",", "."),
-            f"{inst_rank}. / {total_kurum_cnt} Kurum",
+            f"{inst_rank}.",
             f"{inst_daily_avg:.1f}  ({inst_active_days} gün)",
             f"{inst_cancel_cnt}  (%{inst_cancel_rate:.2f})",
             f"{inst_in_hours:,}".replace(",", "."),
@@ -1389,7 +1388,7 @@ def build_kurum_scorecard_pdf(
     elements.append(grid_tbl)
     elements.append(Spacer(1, 3.5 * mm))
 
-    # 5. Kurumsal Değerlendirme ve Geri Bildirim Özeti (Yalnızca il sıralaması ve kurum verileri)
+    # 5. Kurumsal Değerlendirme ve Geri Bildirim Özeti
     shift_eval = (
         f"17:00 sonrası ek mesai / esnek çalışma kapsamında {inst_after_17} aktif çekim (%{inst_after_17_rate:.1f}) yapılmıştır."
         if inst_after_17 > 0
@@ -1399,7 +1398,7 @@ def build_kurum_scorecard_pdf(
     feedback_text = (
         f"<b>Kurumsal Değerlendirme Notu:</b> İncelenen dönemde kurumunuz toplam <b>{inst_active_cnt:,}</b> ".replace(",", ".")
         + f"aktif mamografi işlemi (günlük ortalama <b>{inst_daily_avg:.1f}</b> işlem) ile il genelinde "
-        + f"<b>{total_kurum_cnt} kurum arasında {inst_rank}. sırada</b> yer almıştır. "
+        + f"<b>{inst_rank}. sırada</b> yer almıştır. "
         + f"Dönem içi kayıt iptal oranı <b>%{inst_cancel_rate:.2f}</b> ({inst_cancel_cnt} kayıt) olarak gerçekleşmiştir. {shift_eval}"
     )
 
@@ -2210,7 +2209,7 @@ def main():
 
         p1, p2, p3, p4, p5 = st.columns(5)
         p1.metric("Kurum Aktif İşlem", f"{len(sc_active):,}".replace(",", "."))
-        p2.metric("İl Sıralaması", f"{sc_rank}. / {len(available_scorecard_kurums)} kurum")
+        p2.metric("İl Sıralaması", f"{sc_rank}.")
         p3.metric("Günlük Ort. İşlem", f"{sc_avg:.1f} ({sc_days} gün)")
         p4.metric(
             "İptal Kaydı",
