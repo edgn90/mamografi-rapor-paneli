@@ -370,6 +370,52 @@ def build_congrats_message(
     return message_text, pd.DataFrame(records)
 
 
+def _interpolate_rgb(
+    c1: tuple[int, int, int], c2: tuple[int, int, int], t: float
+) -> tuple[int, int, int]:
+    return (
+        int(round(c1[0] + (c2[0] - c1[0]) * t)),
+        int(round(c1[1] + (c2[1] - c1[1]) * t)),
+        int(round(c1[2] + (c2[2] - c1[2]) * t)),
+    )
+
+
+def _get_daily_heatmap_css(val: float, vmin: float, vmax: float) -> str:
+    """Günlük çekim sayısını düşükten yükseğe renk skalasına dönüştürür ve yüksek kontrastlı metin rengi atar."""
+    if pd.isna(val) or val <= 0:
+        return "background-color: #F8FAFC; color: #94A3B8;"
+
+    if vmax <= vmin:
+        ratio = 1.0
+    else:
+        ratio = min(max((float(val) - vmin) / (vmax - vmin), 0.0), 1.0)
+
+    # Düşük -> Orta-Düşük -> Orta-Yüksek -> En Yüksek (4 duraklı yüksek ayırt edicilikte skala)
+    stops = [
+        (0.00, (254, 249, 195)),  # #FEF9C3 - Açık krem-sarı (Düşük)
+        (0.35, (167, 243, 208)),  # #A7F3D0 - Açık nane yeşili (Orta-Düşük)
+        (0.70, (2, 132, 199)),    # #0284C7 - Canlı mavi (Orta-Yüksek)
+        (1.00, (27, 54, 93)),     # #1B365D - Koyu kurumsal lacivert (En Yüksek)
+    ]
+
+    rgb = stops[-1][1]
+    for i in range(len(stops) - 1):
+        t0, c0 = stops[i]
+        t1, c1 = stops[i + 1]
+        if t0 <= ratio <= t1:
+            local_t = (ratio - t0) / (t1 - t0) if t1 > t0 else 0.0
+            rgb = _interpolate_rgb(c0, c1, local_t)
+            break
+
+    luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+    text_color = "#FFFFFF" if luminance < 0.52 else "#102A43"
+    font_weight = "600" if ratio >= 0.70 else "normal"
+    return (
+        f"background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]}); "
+        f"color: {text_color}; font-weight: {font_weight};"
+    )
+
+
 @st.cache_data(show_spinner=False)
 def load_and_clean_files(
     uploaded_files_bytes: list[tuple[str, bytes]], drop_duplicates: bool
@@ -1810,11 +1856,59 @@ def main():
         )
 
         display_pivot = pivot_with_total.copy()
+        inst_rows = [r for r in display_pivot.index if r != "GENEL TOPLAM"]
+
+        if inst_rows and sorted_dates:
+            daily_matrix_vals = display_pivot.loc[inst_rows, sorted_dates].to_numpy()
+            positive_vals = daily_matrix_vals[daily_matrix_vals > 0]
+            vmin_daily = float(positive_vals.min()) if positive_vals.size > 0 else 1.0
+            vmax_daily = float(positive_vals.max()) if positive_vals.size > 0 else 1.0
+        else:
+            vmin_daily, vmax_daily = 1.0, 1.0
+
+        st.markdown(
+            f"""
+            <div style="display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:8px; font-size:13px; color:#334E68;">
+                <span><b>Günlük Çekim Renk Skalası:</b></span>
+                <span style="background:#F8FAFC; color:#94A3B8; border:1px solid #CBD5E1; padding:2px 8px; border-radius:4px;">0</span>
+                <span style="background:rgb(254, 249, 195); color:#102A43; border:1px solid #E2E8F0; padding:2px 8px; border-radius:4px;">Düşük ({int(vmin_daily)})</span>
+                <span style="background:rgb(167, 243, 208); color:#102A43; border:1px solid #CBD5E1; padding:2px 8px; border-radius:4px;">Orta-Düşük</span>
+                <span style="background:rgb(2, 132, 199); color:#FFFFFF; padding:2px 8px; border-radius:4px;">Orta-Yüksek</span>
+                <span style="background:rgb(27, 54, 93); color:#FFFFFF; font-weight:600; padding:2px 8px; border-radius:4px;">En Yüksek ({int(vmax_daily)})</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        def _style_daily_heatmap(df_sub: pd.DataFrame) -> pd.DataFrame:
+            return df_sub.apply(
+                lambda col: col.map(lambda v: _get_daily_heatmap_css(v, vmin_daily, vmax_daily))
+            )
+
+        pivot_styler = display_pivot.style.format(
+            {col: "{:,.0f}" for col in sorted_dates + ["TOPLAM"]}
+            | {"GÜNLÜK ORT.": "{:.1f}"}
+        )
+
+        if inst_rows and sorted_dates:
+            pivot_styler = pivot_styler.apply(
+                _style_daily_heatmap,
+                subset=pd.IndexSlice[inst_rows, sorted_dates],
+                axis=None,
+            )
+
+        if "GENEL TOPLAM" in display_pivot.index:
+            pivot_styler = pivot_styler.set_properties(
+                subset=pd.IndexSlice[["GENEL TOPLAM"], :],
+                **{
+                    "background-color": "#D9E2EC",
+                    "color": "#102A43",
+                    "font-weight": "bold",
+                },
+            )
+
         st.dataframe(
-            display_pivot.style.format(
-                {col: "{:,.0f}" for col in sorted_dates + ["TOPLAM"]}
-                | {"GÜNLÜK ORT.": "{:.1f}"}
-            ),
+            pivot_styler,
             use_container_width=True,
             height=600,
         )
