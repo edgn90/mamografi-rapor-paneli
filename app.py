@@ -1,4 +1,5 @@
 import io
+import math
 import os
 import re
 from datetime import datetime
@@ -6,10 +7,12 @@ from datetime import datetime
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
+from PIL import Image, ImageDraw, ImageFont
 import plotly.express as px
 import plotly.graph_objects as go
 from reportlab.lib import colors
@@ -165,6 +168,127 @@ def register_pdf_fonts() -> tuple[str, str]:
     if "DejaVuSans" in pdfmetrics.getRegisteredFontNames():
         return "DejaVuSans", "DejaVuSans-Bold"
     return "Helvetica", "Helvetica-Bold"
+
+
+def _draw_five_point_star(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    r_outer: float,
+    r_inner: float,
+    fill_color: tuple[int, int, int],
+    rotation_deg: float = -90.0,
+) -> None:
+    pts = []
+    for i in range(10):
+        angle = math.radians(rotation_deg + i * 36.0)
+        r = r_outer if i % 2 == 0 else r_inner
+        pts.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    draw.polygon(pts, fill=fill_color)
+
+
+def create_official_bilgi_notu_header_image(target_width: float) -> RLImage:
+    """Kurum Performans Karnesi PDF en üstünde yer alan T.C. Sağlık Bakanlığı / İstanbul İl Sağlık Müdürlüğü / BİLGİ NOTU antet şablonunu üretir."""
+    w, h = 2200, 380
+    crimson = (206, 17, 38)  # #CE1126
+
+    # 1. Tam genişlikte kırmızı geçişli BİLGİ NOTU şeridi (y: 294..356)
+    arr = np.full((h, w, 3), 255, dtype=np.uint8)
+    x_idx = np.arange(w, dtype=np.float32)
+    dist = np.abs(x_idx - (w / 2.0)) / (w / 2.0)
+    alpha = np.clip(1.0 - np.power(dist, 1.35), 0.0, 1.0)
+    bar_r = np.round(255.0 - alpha * (255.0 - 200.0)).astype(np.uint8)
+    bar_g = np.round(255.0 - alpha * (255.0 - 20.0)).astype(np.uint8)
+    bar_b = np.round(255.0 - alpha * (255.0 - 34.0)).astype(np.uint8)
+    arr[294:356, :, 0] = bar_r
+    arr[294:356, :, 1] = bar_g
+    arr[294:356, :, 2] = bar_b
+
+    img = Image.fromarray(arr, mode="RGB")
+    draw = ImageDraw.Draw(img)
+
+    # 2. T.C. Sağlık Bakanlığı Amblemi (Üst Orta)
+    cx, cy = w // 2, 92
+    # Dış tırtıklı halka
+    for k in range(36):
+        ang = math.radians(k * 10.0)
+        sx = cx + 77.0 * math.cos(ang)
+        sy = cy + 77.0 * math.sin(ang)
+        draw.ellipse([sx - 4.2, sy - 4.2, sx + 4.2, sy + 4.2], fill=crimson)
+
+    draw.ellipse([cx - 75, cy - 75, cx + 75, cy + 75], outline=crimson, width=4)
+    draw.ellipse([cx - 70, cy - 70, cx + 70, cy + 70], outline=crimson, width=2)
+    draw.ellipse([cx - 46, cy - 46, cx + 46, cy + 46], outline=crimson, width=3)
+
+    # 16 Yıldız
+    for k in range(16):
+        ang = math.radians(-90.0 + k * (360.0 / 16.0))
+        sx = cx + 58.5 * math.cos(ang)
+        sy = cy + 58.5 * math.sin(ang)
+        _draw_five_point_star(draw, sx, sy, 5.4, 2.2, crimson, rotation_deg=-90.0)
+
+    # Ay-Yıldız (üst iç)
+    draw.ellipse([cx - 10, cy - 38, cx + 10, cy - 18], fill=crimson)
+    draw.ellipse([cx - 7.5, cy - 39.5, cx + 7.5, cy - 22.5], fill=(255, 255, 255))
+    _draw_five_point_star(draw, cx, cy - 31.5, 4.3, 1.7, crimson, rotation_deg=-90.0)
+
+    # Kanatlı Asa ve Yılanlar (merkez figür)
+    draw.rectangle([cx - 2.2, cy - 17, cx + 2.2, cy + 37], fill=crimson)
+    draw.ellipse([cx - 5, cy - 20, cx + 5, cy - 13], fill=crimson)
+    # Simetrik kanatlar (4 katman tüy)
+    wing_tiers = [
+        (-13, -7, 34, 14),
+        (-6, 0, 29, 12),
+        (1, 7, 23, 10),
+        (8, 13, 17, 8),
+    ]
+    for y_top, y_bot, span_x, tip_drop in wing_tiers:
+        # Sol kanat
+        draw.polygon(
+            [
+                (cx - 3, cy + y_top),
+                (cx - span_x, cy + y_top - 3),
+                (cx - span_x + 4, cy + y_bot + tip_drop - 8),
+                (cx - 3, cy + y_bot),
+            ],
+            fill=crimson,
+        )
+        # Sağ kanat
+        draw.polygon(
+            [
+                (cx + 3, cy + y_top),
+                (cx + span_x, cy + y_top - 3),
+                (cx + span_x - 4, cy + y_bot + tip_drop - 8),
+                (cx + 3, cy + y_bot),
+            ],
+            fill=crimson,
+        )
+    # Dolanan çift yılan kıvrımları
+    for s_y in (-6, 5, 16, 26):
+        draw.arc([cx - 11, cy + s_y - 4, cx + 11, cy + s_y + 6], start=0, end=360, fill=crimson, width=3)
+
+    # 3. Kurum Başlık Metinleri
+    ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+    try:
+        font_ministry = ImageFont.truetype(os.path.join(ttf_dir, "DejaVuSans-Bold.ttf"), 32)
+        font_city = ImageFont.truetype(os.path.join(ttf_dir, "DejaVuSans.ttf"), 24)
+        font_dir = ImageFont.truetype(os.path.join(ttf_dir, "DejaVuSans.ttf"), 24)
+        font_banner = ImageFont.truetype(os.path.join(ttf_dir, "DejaVuSerif-Bold.ttf"), 38)
+    except Exception:
+        font_ministry = font_city = font_dir = font_banner = ImageFont.load_default()
+
+    draw.text((cx, 198), "T.C. SAĞLIK BAKANLIĞI", fill=crimson, font=font_ministry, anchor="mm")
+    draw.text((cx, 233), "İSTANBUL", fill=crimson, font=font_city, anchor="mm")
+    draw.text((cx, 263), "İL SAĞLIK MÜDÜRLÜĞÜ", fill=crimson, font=font_dir, anchor="mm")
+
+    # 4. Şerit Ortası Beyaz "BİLGİ NOTU" Yazısı
+    draw.text((cx, 325), "BİLGİ NOTU", fill=(255, 255, 255), font=font_banner, anchor="mm")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    buf.seek(0)
+    aspect_ratio = float(h) / float(w)
+    return RLImage(buf, width=target_width, height=target_width * aspect_ratio)
 
 
 def normalize_text(series: pd.Series) -> pd.Series:
@@ -1143,7 +1267,7 @@ def _create_scorecard_chart(
 ) -> io.BytesIO:
     """Kuruma özel tek sayfalık karne için günlük seyir ve saatlik yoğunluk çift grafiği üretir."""
     plt.rcParams["font.family"] = "DejaVu Sans"
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 2.9), dpi=220)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 2.55), dpi=220)
     fig.patch.set_facecolor("white")
 
     # Sol panel: Günlük aktif işlem seyri
@@ -1194,7 +1318,7 @@ def _create_scorecard_chart(
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
-    plt.tight_layout(pad=1.0)
+    plt.tight_layout(pad=0.9)
     img_buf = io.BytesIO()
     fig.savefig(img_buf, format="png", dpi=220)
     plt.close(fig)
@@ -1215,7 +1339,8 @@ def build_kurum_scorecard_pdf(
 
     page_w, page_h = A4  # 210mm x 297mm (Tek sayfa dikey kurumsal karne)
     margin_lr = 12 * mm
-    margin_tb = 11 * mm
+    margin_top = 8 * mm
+    margin_bottom = 10 * mm
     usable_w = page_w - 2 * margin_lr
 
     doc = SimpleDocTemplate(
@@ -1223,8 +1348,8 @@ def build_kurum_scorecard_pdf(
         pagesize=A4,
         leftMargin=margin_lr,
         rightMargin=margin_lr,
-        topMargin=margin_tb,
-        bottomMargin=margin_tb,
+        topMargin=margin_top,
+        bottomMargin=margin_bottom,
         title=f"Kurum Performans Karnesi - {selected_kurum}",
     )
 
@@ -1233,43 +1358,43 @@ def build_kurum_scorecard_pdf(
         "CardTitle",
         parent=styles["Heading1"],
         fontName=font_bold,
-        fontSize=12,
-        leading=15,
+        fontSize=10.5,
+        leading=13.5,
         textColor=colors.white,
-        spaceAfter=2,
+        spaceAfter=1.5,
     )
     header_sub_style = ParagraphStyle(
         "CardHeaderSub",
         parent=styles["Normal"],
         fontName=font_regular,
-        fontSize=8,
-        leading=11,
+        fontSize=7.5,
+        leading=10,
         textColor=colors.HexColor("#D9E2EC"),
     )
     sec_style = ParagraphStyle(
         "CardSec",
         parent=styles["Heading2"],
         fontName=font_bold,
-        fontSize=9.4,
-        leading=12.5,
+        fontSize=8.8,
+        leading=11.5,
         textColor=colors.HexColor("#1B365D"),
-        spaceBefore=5,
-        spaceAfter=4,
+        spaceBefore=3.5,
+        spaceAfter=3,
     )
     note_style = ParagraphStyle(
         "CardNote",
         parent=styles["Normal"],
         fontName=font_regular,
-        fontSize=7.8,
-        leading=11,
+        fontSize=7.4,
+        leading=10.2,
         textColor=colors.HexColor("#1F2933"),
     )
     kpi_hdr_style = ParagraphStyle(
         "CardKpiHdr",
         parent=styles["Normal"],
         fontName=font_bold,
-        fontSize=6.8,
-        leading=8.5,
+        fontSize=6.6,
+        leading=8.2,
         textColor=colors.white,
         alignment=TA_CENTER,
     )
@@ -1298,7 +1423,11 @@ def build_kurum_scorecard_pdf(
 
     elements = []
 
-    # 1. Üst Kurumsal Başlık Bandı
+    # 0. Resmi Üst Antet Şablonu (T.C. Sağlık Bakanlığı / İstanbul İl Sağlık Müdürlüğü / BİLGİ NOTU)
+    elements.append(create_official_bilgi_notu_header_image(usable_w))
+    elements.append(Spacer(1, 2.5 * mm))
+
+    # 1. Kurum Bilgi Başlık Bandı
     banner_table = Table(
         [
             [Paragraph("MAMOGRAFİ TARAMA HİZMETLERİ — KURUM PERFORMANS KARNESİ", title_style)],
@@ -1318,17 +1447,17 @@ def build_kurum_scorecard_pdf(
         TableStyle(
             [
                 ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#1B365D")),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (0, 0), 7),
-                ("BOTTOMPADDING", (0, 0), (0, 0), 2),
+                ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                ("TOPPADDING", (0, 0), (0, 0), 5),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 1.5),
                 ("TOPPADDING", (0, 1), (0, 1), 1),
-                ("BOTTOMPADDING", (0, 1), (0, 1), 7),
+                ("BOTTOMPADDING", (0, 1), (0, 1), 5),
             ]
         )
     )
     elements.append(banner_table)
-    elements.append(Spacer(1, 3.5 * mm))
+    elements.append(Spacer(1, 2.5 * mm))
 
     # 2. 6'lı KPI Özeti (İl sıralamasında yalnızca kurum sırası yer alır)
     kpi_rows = [
@@ -1356,21 +1485,21 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), font_bold),
-                ("FONTSIZE", (0, 0), (-1, 0), 6.8),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.6),
                 ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F0F4F8")),
                 ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#102A43")),
                 ("FONTNAME", (0, 1), (-1, 1), font_bold),
-                ("FONTSIZE", (0, 1), (-1, 1), 8.2),
+                ("FONTSIZE", (0, 1), (-1, 1), 7.8),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#BCCCDC")),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.2),
             ]
         )
     )
     elements.append(kpi_tbl)
-    elements.append(Spacer(1, 3 * mm))
+    elements.append(Spacer(1, 2 * mm))
 
     # 3. Günlük Seyir & Saatlik Yoğunluk Grafiği
     elements.append(Paragraph("1. Günlük Performans Seyri ve Saatlik Çalışma Profili", sec_style))
@@ -1395,9 +1524,9 @@ def build_kurum_scorecard_pdf(
         inst_hourly_series=inst_hourly_series,
         inst_daily_avg=inst_daily_avg,
     )
-    chart_img = RLImage(chart_buf, width=usable_w, height=54 * mm)
+    chart_img = RLImage(chart_buf, width=usable_w, height=45 * mm)
     elements.append(chart_img)
-    elements.append(Spacer(1, 3 * mm))
+    elements.append(Spacer(1, 2 * mm))
 
     # 4. Günlük İşlem Dökümü (Tek sayfaya sığması için 3 yan yana sütun bloğu)
     elements.append(Paragraph("2. Dönem İçi Günlük İşlem Dökümü (Aktif / İptal)", sec_style))
@@ -1433,22 +1562,22 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), font_bold),
-                ("FONTSIZE", (0, 0), (-1, 0), 6.8),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.5),
                 ("FONTNAME", (0, 1), (-1, -1), font_regular),
-                ("FONTSIZE", (0, 1), (-1, -1), 6.8),
+                ("FONTSIZE", (0, 1), (-1, -1), 6.5),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
                 ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
                 ("LINEAFTER", (2, 0), (2, -1), 0.9, colors.HexColor("#829AB1")),
                 ("LINEAFTER", (5, 0), (5, -1), 0.9, colors.HexColor("#829AB1")),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.4),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0),
             ]
         )
     )
     elements.append(grid_tbl)
-    elements.append(Spacer(1, 3.5 * mm))
+    elements.append(Spacer(1, 2.5 * mm))
 
     # 5. Kurumsal Değerlendirme ve Geri Bildirim Özeti
     shift_eval = (
@@ -1477,8 +1606,8 @@ def build_kurum_scorecard_pdf(
                 ("BOX", (0, 0), (-1, -1), 0.75, fb_border_color),
                 ("LEFTPADDING", (0, 0), (-1, -1), 7),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
             ]
         )
     )
@@ -1490,10 +1619,10 @@ def build_kurum_scorecard_pdf(
         canvas_obj.setFillColor(colors.HexColor("#627D98"))
         canvas_obj.drawString(
             margin_lr,
-            6 * mm,
+            5.5 * mm,
             "Mamografi İşlem Raporlama Sistemi | Kurum Performans Karnesi",
         )
-        canvas_obj.drawRightString(page_w - margin_lr, 6 * mm, f"Sayfa {doc_obj.page} / 1")
+        canvas_obj.drawRightString(page_w - margin_lr, 5.5 * mm, f"Sayfa {doc_obj.page} / 1")
         canvas_obj.restoreState()
 
     doc.build(elements, onFirstPage=draw_scorecard_footer, onLaterPages=draw_scorecard_footer)
