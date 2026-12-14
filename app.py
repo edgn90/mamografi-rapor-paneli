@@ -136,7 +136,7 @@ HOSPITAL_DISTRICT_FALLBACKS = [
     ("HAYDARPAŞA", "Üsküdar"),
     ("SİYAMİ ERSEK", "Üsküdar"),
     ("ZEYNEP KAMİL", "Üsküdar"),
-    ("KANUNİ SULTAN SÜLEYMAN", "Küçükçekçekmece" if False else "Küçükçekmece"),
+    ("KANUNİ SULTAN SÜLEYMAN", "Küçükçekmece"),
     ("MEHMET AKİF ERSOY", "Küçükçekmece"),
     ("YEDİKULE", "Zeytinburnu"),
     ("SÜREYYAPAŞA", "Maltepe"),
@@ -1491,7 +1491,7 @@ def build_kurum_scorecard_pdf(
         canvas_obj.drawString(
             margin_lr,
             6 * mm,
-            "KVKK Uyumlu İstatistiksel Geri Bildirim Karnesi — Hasta kimlik verileri işlenmemiştir.",
+            "Mamografi İşlem Raporlama Sistemi | Kurum Performans Karnesi",
         )
         canvas_obj.drawRightString(page_w - margin_lr, 6 * mm, f"Sayfa {doc_obj.page} / 1")
         canvas_obj.restoreState()
