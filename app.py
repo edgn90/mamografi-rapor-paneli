@@ -1,4 +1,6 @@
+import base64
 import io
+import math
 import os
 import re
 from datetime import datetime
@@ -10,11 +12,12 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
+from PIL import Image as PILImage, ImageDraw, ImageFont
 import plotly.express as px
 import plotly.graph_objects as go
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
@@ -35,6 +38,20 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# İsteğe bağlı olarak özel bir Base64 PNG/JPG antet metnini buraya yapıştırabilirsiniz.
+# Boş bırakılırsa sırasıyla: (1) Arayüzden yüklenen logo, (2) Klasördeki logo.png/antet.png,
+# (3) Yerleşik otomatik kurumsal antet kullanılır.
+CUSTOM_HEADER_LOGO_B64 = ""
+
+LOCAL_LOGO_CANDIDATES = [
+    "header_logo.png",
+    "kurum_logo.png",
+    "antet.png",
+    "logo.png",
+    "header_logo.jpg",
+    "logo.jpg",
+]
 
 REQUIRED_COLUMNS = [
     "Erişim Numarası",
@@ -165,6 +182,139 @@ def register_pdf_fonts() -> tuple[str, str]:
     if "DejaVuSans" in pdfmetrics.getRegisteredFontNames():
         return "DejaVuSans", "DejaVuSans-Bold"
     return "Helvetica", "Helvetica-Bold"
+
+
+@st.cache_data(show_spinner=False)
+def generate_default_header_banner_bytes() -> bytes:
+    """Harici logo yüklenmediğinde kullanılacak T.C. Sağlık Bakanlığı İstanbul İl Sağlık Müdürlüğü üst antetini üretir."""
+    w, h = 1387, 237
+    img = PILImage.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+    reg_ttf = os.path.join(ttf_dir, "DejaVuSans.ttf")
+    bold_ttf = os.path.join(ttf_dir, "DejaVuSans-Bold.ttf")
+
+    try:
+        font_title = ImageFont.truetype(bold_ttf, 22)
+        font_sub1 = ImageFont.truetype(reg_ttf, 16)
+        font_sub2 = ImageFont.truetype(reg_ttf, 15)
+        font_band = ImageFont.truetype(bold_ttf, 21)
+    except Exception:
+        font_title = font_sub1 = font_sub2 = font_band = ImageFont.load_default()
+
+    crimson = (200, 16, 46)
+    cx, cy = w // 2, 54
+
+    # Amblem dış halkaları ve 16 yıldız motifi
+    draw.ellipse((cx - 42, cy - 42, cx + 42, cy + 42), outline=crimson, width=3)
+    draw.ellipse((cx - 32, cy - 32, cx + 32, cy + 32), outline=crimson, width=2)
+    for k in range(16):
+        ang = (2 * math.pi * k) / 16.0
+        sx = cx + int(round(37 * math.cos(ang)))
+        sy = cy + int(round(37 * math.sin(ang)))
+        draw.ellipse((sx - 2, sy - 2, sx + 2, sy + 2), fill=crimson)
+
+    # Merkez hilal ve tıp sembolü
+    draw.ellipse((cx - 12, cy - 15, cx + 12, cy + 9), fill=crimson)
+    draw.ellipse((cx - 9, cy - 17, cx + 9, cy + 1), fill=(255, 255, 255))
+    draw.line((cx, cy - 18, cx, cy + 22), fill=crimson, width=3)
+    draw.arc((cx - 16, cy - 10, cx + 16, cy + 6), start=190, end=350, fill=crimson, width=2)
+
+    # Kurum başlık metinleri
+    def _draw_centered(y_pos: int, text: str, fnt, fill_col):
+        bbox = draw.textbbox((0, 0), text, font=fnt)
+        tw = bbox[2] - bbox[0]
+        draw.text(((w - tw) // 2, y_pos), text, font=fnt, fill=fill_col)
+
+    _draw_centered(105, "T.C. SAĞLIK BAKANLIĞI", font_title, crimson)
+    _draw_centered(133, "İSTANBUL", font_sub1, crimson)
+    _draw_centered(154, "İL SAĞLIK MÜDÜRLÜĞÜ", font_sub2, crimson)
+
+    # Alt kısımda kenarlara doğru yumuşayan kırmızı BİLGİ NOTU şeridi
+    band_top, band_bottom = 192, 231
+    for x in range(w):
+        dist_ratio = abs(x - cx) / float(cx)
+        alpha = max(0.0, 1.0 - (dist_ratio ** 1.65))
+        r = int(round(255 - (255 - crimson[0]) * alpha))
+        g = int(round(255 - (255 - crimson[1]) * alpha))
+        b = int(round(255 - (255 - crimson[2]) * alpha))
+        draw.line((x, band_top, x, band_bottom), fill=(r, g, b))
+
+    band_text = "BİLGİ NOTU"
+    bbox = draw.textbbox((0, 0), band_text, font=font_band)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    draw.text(
+        ((w - tw) // 2, band_top + (band_bottom - band_top - th) // 2 - 2),
+        band_text,
+        font=font_band,
+        fill=(255, 255, 255),
+    )
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def resolve_header_logo_bytes(uploaded_logo_bytes: bytes | None = None) -> tuple[bytes, str]:
+    """
+    Aktif kurumsal antet/logo görselini öncelik sırasına göre çözer:
+    1. Arayüzden yüklenen görsel
+    2. CUSTOM_HEADER_LOGO_B64 sabiti (tanımlanmışsa)
+    3. Proje klasöründeki yerel logo dosyası (header_logo.png, logo.png vb.)
+    4. Yerleşik otomatik kurumsal antet
+    """
+    if uploaded_logo_bytes:
+        return uploaded_logo_bytes, "Yüklenen Özel Logo"
+
+    if CUSTOM_HEADER_LOGO_B64.strip():
+        try:
+            decoded = base64.b64decode(CUSTOM_HEADER_LOGO_B64.strip())
+            return decoded, "Yerleşik Base64 Antet"
+        except Exception:
+            pass
+
+    base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    for fname in LOCAL_LOGO_CANDIDATES:
+        candidate_path = os.path.join(base_dir, fname)
+        if os.path.exists(candidate_path):
+            with open(candidate_path, "rb") as f:
+                return f.read(), f"Yerel Dosya ({fname})"
+
+    return generate_default_header_banner_bytes(), "Varsayılan Kurumsal Antet"
+
+
+def make_reportlab_logo_flowable(
+    logo_bytes: bytes, max_width: float, max_height: float
+) -> RLImage | None:
+    """Logo baytlarını en-boy oranını koruyarak ReportLab Image nesnesine dönüştürür."""
+    if not logo_bytes:
+        return None
+    try:
+        pil_img = PILImage.open(io.BytesIO(logo_bytes))
+        if pil_img.mode not in ("RGB", "RGBA"):
+            pil_img = pil_img.convert("RGBA")
+        px_w, px_h = pil_img.size
+        if px_w <= 0 or px_h <= 0:
+            return None
+
+        clean_buf = io.BytesIO()
+        pil_img.save(clean_buf, format="PNG")
+        clean_buf.seek(0)
+
+        aspect = px_h / float(px_w)
+        target_w = max_width
+        target_h = target_w * aspect
+        if target_h > max_height:
+            target_h = max_height
+            target_w = target_h / aspect
+
+        rl_img = RLImage(clean_buf, width=target_w, height=target_h)
+        rl_img.hAlign = "CENTER"
+        return rl_img
+    except Exception:
+        return None
 
 
 def normalize_text(series: pd.Series) -> pd.Series:
@@ -314,8 +464,6 @@ def format_tr_date_range_text(start_d, end_d) -> str:
     s_str = f"{start_d.day} {TURKISH_MONTHS[start_d.month]}"
     e_str = f"{end_d.day} {TURKISH_MONTHS[end_d.month]}"
     if start_d == end_d:
-        if start_d.year != end_d.year:
-            return f"{s_str} {start_d.year}"
         return s_str
     if start_d.year != end_d.year:
         return f"{s_str} {start_d.year} – {e_str} {end_d.year}"
@@ -406,7 +554,6 @@ def _get_daily_heatmap_css(val: float, vmin: float, vmax: float) -> str:
     else:
         ratio = min(max((float(val) - vmin) / (vmax - vmin), 0.0), 1.0)
 
-    # Düşük -> Orta-Düşük -> Orta-Yüksek -> En Yüksek (4 duraklı yüksek ayırt edicilikte skala)
     stops = [
         (0.00, (254, 249, 195)),  # #FEF9C3 - Açık krem-sarı (Düşük)
         (0.35, (167, 243, 208)),  # #A7F3D0 - Açık nane yeşili (Orta-Düşük)
@@ -594,20 +741,25 @@ def build_ilce_excel_export(ilce_summary: pd.DataFrame) -> bytes:
     return output.getvalue()
 
 
-def build_ilce_pdf_export(ilce_summary: pd.DataFrame, meta_info: dict) -> bytes:
+def build_ilce_pdf_export(
+    ilce_summary: pd.DataFrame,
+    meta_info: dict,
+    logo_bytes: bytes | None = None,
+) -> bytes:
     font_regular, font_bold = register_pdf_fonts()
     buffer = io.BytesIO()
 
     page_w, page_h = landscape(A4)
     margin = 12 * mm
+    usable_w = page_w - 2 * margin
 
     doc = SimpleDocTemplate(
         buffer,
         pagesize=landscape(A4),
         leftMargin=margin,
         rightMargin=margin,
-        topMargin=14 * mm,
-        bottomMargin=14 * mm,
+        topMargin=11 * mm,
+        bottomMargin=12 * mm,
         title="İlçe Bazlı Mamografi İşlem Özeti",
     )
 
@@ -616,10 +768,10 @@ def build_ilce_pdf_export(ilce_summary: pd.DataFrame, meta_info: dict) -> bytes:
         "IlceReportTitle",
         parent=styles["Heading1"],
         fontName=font_bold,
-        fontSize=14,
-        leading=18,
+        fontSize=13,
+        leading=17,
         textColor=colors.HexColor("#102A43"),
-        spaceAfter=4,
+        spaceAfter=3,
     )
     subtitle_style = ParagraphStyle(
         "IlceReportSubtitle",
@@ -628,18 +780,26 @@ def build_ilce_pdf_export(ilce_summary: pd.DataFrame, meta_info: dict) -> bytes:
         fontSize=8.5,
         leading=12,
         textColor=colors.HexColor("#486581"),
-        spaceAfter=8,
+        spaceAfter=7,
     )
 
-    elements = [
-        Paragraph("MAMOGRAFİ İŞLEM SAYILARI — İLÇE BAZLI ÖZET RAPORU", title_style),
-        Paragraph(
-            f"Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
-            f"Aktif İlçe Sayısı: <b>{len(ilce_summary)}</b> &nbsp;|&nbsp; "
-            f"Rapor Oluşturma: <b>{meta_info['generated_at']}</b>",
-            subtitle_style,
-        ),
-    ]
+    elements = []
+    logo_img = make_reportlab_logo_flowable(logo_bytes, max_width=usable_w * 0.78, max_height=24 * mm)
+    if logo_img is not None:
+        elements.append(logo_img)
+        elements.append(Spacer(1, 2.5 * mm))
+
+    elements.extend(
+        [
+            Paragraph("MAMOGRAFİ İŞLEM SAYILARI — İLÇE BAZLI ÖZET RAPORU", title_style),
+            Paragraph(
+                f"Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
+                f"Aktif İlçe Sayısı: <b>{len(ilce_summary)}</b> &nbsp;|&nbsp; "
+                f"Rapor Oluşturma: <b>{meta_info['generated_at']}</b>",
+                subtitle_style,
+            ),
+        ]
+    )
 
     export_df = prepare_ilce_export_df(ilce_summary)
     headers = [
@@ -812,19 +972,22 @@ def build_pdf_export(
     kurum_summary: pd.DataFrame,
     daily_summary: pd.DataFrame,
     meta_info: dict,
+    logo_bytes: bytes | None = None,
 ) -> bytes:
     font_regular, font_bold = register_pdf_fonts()
     buffer = io.BytesIO()
 
     page_w, page_h = landscape(A4)
     margin = 12 * mm
+    usable_width = page_w - 2 * margin
+
     doc = SimpleDocTemplate(
         buffer,
         pagesize=landscape(A4),
         leftMargin=margin,
         rightMargin=margin,
-        topMargin=14 * mm,
-        bottomMargin=14 * mm,
+        topMargin=11 * mm,
+        bottomMargin=12 * mm,
         title="Mamografi İşlem Sayıları Raporu",
     )
 
@@ -833,10 +996,10 @@ def build_pdf_export(
         "ReportTitle",
         parent=styles["Heading1"],
         fontName=font_bold,
-        fontSize=14,
-        leading=18,
+        fontSize=13,
+        leading=17,
         textColor=colors.HexColor("#102A43"),
-        spaceAfter=4,
+        spaceAfter=3,
     )
     subtitle_style = ParagraphStyle(
         "ReportSubtitle",
@@ -845,7 +1008,7 @@ def build_pdf_export(
         fontSize=8.5,
         leading=12,
         textColor=colors.HexColor("#486581"),
-        spaceAfter=8,
+        spaceAfter=7,
     )
     section_style = ParagraphStyle(
         "SectionHeader",
@@ -854,8 +1017,8 @@ def build_pdf_export(
         fontSize=10.5,
         leading=14,
         textColor=colors.HexColor("#1B365D"),
-        spaceBefore=6,
-        spaceAfter=5,
+        spaceBefore=5,
+        spaceAfter=4,
     )
     cell_left_style = ParagraphStyle(
         "CellLeft",
@@ -875,6 +1038,13 @@ def build_pdf_export(
     )
 
     elements = []
+
+    logo_img = make_reportlab_logo_flowable(
+        logo_bytes, max_width=usable_width * 0.78, max_height=24 * mm
+    )
+    if logo_img is not None:
+        elements.append(logo_img)
+        elements.append(Spacer(1, 2.5 * mm))
 
     elements.append(
         Paragraph("MAMOGRAFİ İŞLEM SAYILARI RAPORU (KURUM VE GÜN BAZLI)", title_style)
@@ -906,7 +1076,6 @@ def build_pdf_export(
             meta_info["daily_avg"],
         ],
     ]
-    usable_width = page_w - 2 * margin
     kpi_table = Table(kpi_data, colWidths=[usable_width / 6.0] * 6)
     kpi_table.setStyle(
         TableStyle(
@@ -922,13 +1091,13 @@ def build_pdf_export(
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#BCCCDC")),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
             ]
         )
     )
     elements.append(kpi_table)
-    elements.append(Spacer(1, 6 * mm))
+    elements.append(Spacer(1, 5 * mm))
 
     elements.append(Paragraph("1. Kurum Bazlı İşlem Özeti", section_style))
 
@@ -1143,10 +1312,9 @@ def _create_scorecard_chart(
 ) -> io.BytesIO:
     """Kuruma özel tek sayfalık karne için günlük seyir ve saatlik yoğunluk çift grafiği üretir."""
     plt.rcParams["font.family"] = "DejaVu Sans"
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 2.9), dpi=220)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 2.65), dpi=220)
     fig.patch.set_facecolor("white")
 
-    # Sol panel: Günlük aktif işlem seyri
     x_labels = [d[:5] for d in inst_daily_df["Tarih_Str"]]
     y_vals = inst_daily_df["Aktif_Islem"].tolist()
     x_pos = list(range(len(x_labels)))
@@ -1171,7 +1339,6 @@ def _create_scorecard_chart(
     ax1.spines["right"].set_visible(False)
     ax1.legend(loc="upper right", fontsize=6.4, frameon=True, facecolor="#F8FAFC", edgecolor="none")
 
-    # Sağ panel: Saatlik yoğunluk profili (08:00-17:00 Mesai İçi vs 17:00+ Ek Mesai)
     hours = list(range(8, 22))
     h_vals = [int(inst_hourly_series.get(h, 0)) for h in hours]
     h_labels = [f"{h:02d}:00" for h in hours]
@@ -1194,7 +1361,7 @@ def _create_scorecard_chart(
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
-    plt.tight_layout(pad=1.0)
+    plt.tight_layout(pad=0.9)
     img_buf = io.BytesIO()
     fig.savefig(img_buf, format="png", dpi=220)
     plt.close(fig)
@@ -1208,6 +1375,7 @@ def build_kurum_scorecard_pdf(
     kurum_summary: pd.DataFrame,
     sorted_dates: list[str],
     date_range_str: str,
+    logo_bytes: bytes | None = None,
 ) -> bytes:
     """Seçilen tek bir kurumun günlük performansını, aktif/iptal oranını ve il sıralamasını içeren 1 sayfalık A4 PDF karne üretir."""
     font_regular, font_bold = register_pdf_fonts()
@@ -1215,7 +1383,7 @@ def build_kurum_scorecard_pdf(
 
     page_w, page_h = A4  # 210mm x 297mm (Tek sayfa dikey kurumsal karne)
     margin_lr = 12 * mm
-    margin_tb = 11 * mm
+    margin_tb = 9 * mm
     usable_w = page_w - 2 * margin_lr
 
     doc = SimpleDocTemplate(
@@ -1233,43 +1401,43 @@ def build_kurum_scorecard_pdf(
         "CardTitle",
         parent=styles["Heading1"],
         fontName=font_bold,
-        fontSize=12,
-        leading=15,
+        fontSize=11.5,
+        leading=14,
         textColor=colors.white,
-        spaceAfter=2,
+        spaceAfter=1.5,
     )
     header_sub_style = ParagraphStyle(
         "CardHeaderSub",
         parent=styles["Normal"],
         fontName=font_regular,
-        fontSize=8,
-        leading=11,
+        fontSize=7.8,
+        leading=10.5,
         textColor=colors.HexColor("#D9E2EC"),
     )
     sec_style = ParagraphStyle(
         "CardSec",
         parent=styles["Heading2"],
         fontName=font_bold,
-        fontSize=9.4,
-        leading=12.5,
+        fontSize=9.0,
+        leading=11.5,
         textColor=colors.HexColor("#1B365D"),
-        spaceBefore=5,
-        spaceAfter=4,
+        spaceBefore=3.5,
+        spaceAfter=3,
     )
     note_style = ParagraphStyle(
         "CardNote",
         parent=styles["Normal"],
         fontName=font_regular,
-        fontSize=7.8,
-        leading=11,
+        fontSize=7.5,
+        leading=10.3,
         textColor=colors.HexColor("#1F2933"),
     )
     kpi_hdr_style = ParagraphStyle(
         "CardKpiHdr",
         parent=styles["Normal"],
         fontName=font_bold,
-        fontSize=6.8,
-        leading=8.5,
+        fontSize=6.7,
+        leading=8.2,
         textColor=colors.white,
         alignment=TA_CENTER,
     )
@@ -1298,6 +1466,13 @@ def build_kurum_scorecard_pdf(
 
     elements = []
 
+    # 0. Kurumsal Üst Antet / Logo (Varsa veya Varsayılan Antet Aktifse)
+    logo_img = make_reportlab_logo_flowable(logo_bytes, max_width=usable_w, max_height=31 * mm)
+    has_logo = logo_img is not None
+    if has_logo:
+        elements.append(logo_img)
+        elements.append(Spacer(1, 2.2 * mm))
+
     # 1. Üst Kurumsal Başlık Bandı
     banner_table = Table(
         [
@@ -1320,15 +1495,15 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#1B365D")),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (0, 0), 7),
-                ("BOTTOMPADDING", (0, 0), (0, 0), 2),
+                ("TOPPADDING", (0, 0), (0, 0), 5.5),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 1.5),
                 ("TOPPADDING", (0, 1), (0, 1), 1),
-                ("BOTTOMPADDING", (0, 1), (0, 1), 7),
+                ("BOTTOMPADDING", (0, 1), (0, 1), 5.5),
             ]
         )
     )
     elements.append(banner_table)
-    elements.append(Spacer(1, 3.5 * mm))
+    elements.append(Spacer(1, 2.8 * mm))
 
     # 2. 6'lı KPI Özeti (İl sıralamasında yalnızca kurum sırası yer alır)
     kpi_rows = [
@@ -1356,21 +1531,21 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), font_bold),
-                ("FONTSIZE", (0, 0), (-1, 0), 6.8),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.7),
                 ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F0F4F8")),
                 ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#102A43")),
                 ("FONTNAME", (0, 1), (-1, 1), font_bold),
-                ("FONTSIZE", (0, 1), (-1, 1), 8.2),
+                ("FONTSIZE", (0, 1), (-1, 1), 8.0),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#BCCCDC")),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.4),
             ]
         )
     )
     elements.append(kpi_tbl)
-    elements.append(Spacer(1, 3 * mm))
+    elements.append(Spacer(1, 2.2 * mm))
 
     # 3. Günlük Seyir & Saatlik Yoğunluk Grafiği
     elements.append(Paragraph("1. Günlük Performans Seyri ve Saatlik Çalışma Profili", sec_style))
@@ -1395,9 +1570,10 @@ def build_kurum_scorecard_pdf(
         inst_hourly_series=inst_hourly_series,
         inst_daily_avg=inst_daily_avg,
     )
-    chart_img = RLImage(chart_buf, width=usable_w, height=54 * mm)
+    chart_h = 44 * mm if has_logo else 52 * mm
+    chart_img = RLImage(chart_buf, width=usable_w, height=chart_h)
     elements.append(chart_img)
-    elements.append(Spacer(1, 3 * mm))
+    elements.append(Spacer(1, 2.0 * mm))
 
     # 4. Günlük İşlem Dökümü (Tek sayfaya sığması için 3 yan yana sütun bloğu)
     elements.append(Paragraph("2. Dönem İçi Günlük İşlem Dökümü (Aktif / İptal)", sec_style))
@@ -1433,22 +1609,22 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), font_bold),
-                ("FONTSIZE", (0, 0), (-1, 0), 6.8),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.6),
                 ("FONTNAME", (0, 1), (-1, -1), font_regular),
-                ("FONTSIZE", (0, 1), (-1, -1), 6.8),
+                ("FONTSIZE", (0, 1), (-1, -1), 6.6),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
                 ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
                 ("LINEAFTER", (2, 0), (2, -1), 0.9, colors.HexColor("#829AB1")),
                 ("LINEAFTER", (5, 0), (5, -1), 0.9, colors.HexColor("#829AB1")),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.4),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0),
             ]
         )
     )
     elements.append(grid_tbl)
-    elements.append(Spacer(1, 3.5 * mm))
+    elements.append(Spacer(1, 2.5 * mm))
 
     # 5. Kurumsal Değerlendirme ve Geri Bildirim Özeti
     shift_eval = (
@@ -1475,10 +1651,10 @@ def build_kurum_scorecard_pdf(
             [
                 ("BACKGROUND", (0, 0), (-1, -1), fb_bg_color),
                 ("BOX", (0, 0), (-1, -1), 0.75, fb_border_color),
-                ("LEFTPADDING", (0, 0), (-1, -1), 7),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
             ]
         )
     )
@@ -1490,10 +1666,10 @@ def build_kurum_scorecard_pdf(
         canvas_obj.setFillColor(colors.HexColor("#627D98"))
         canvas_obj.drawString(
             margin_lr,
-            6 * mm,
+            5.5 * mm,
             "Mamografi İşlem Raporlama Sistemi | Kurum Performans Karnesi",
         )
-        canvas_obj.drawRightString(page_w - margin_lr, 6 * mm, f"Sayfa {doc_obj.page} / 1")
+        canvas_obj.drawRightString(page_w - margin_lr, 5.5 * mm, f"Sayfa {doc_obj.page} / 1")
         canvas_obj.restoreState()
 
     doc.build(elements, onFirstPage=draw_scorecard_footer, onLaterPages=draw_scorecard_footer)
@@ -1526,6 +1702,24 @@ def main():
             "sütunları okuma aşamasında dışarıda bırakılır ve veriler kalıcı olarak depolanmaz."
         )
 
+        st.header("2. Kurumsal Antet / Logo")
+        show_pdf_logo = st.checkbox(
+            "PDF Çıktılarında Kurumsal Üst Anteti Göster",
+            value=True,
+            help="Kurum Performans Karnesi ve genel PDF raporlarının üst kısmına kurum antetini ekler.",
+        )
+        uploaded_logo_file = st.file_uploader(
+            "Özel Üst Antet / Logo Yükle (Opsiyonel)",
+            type=["png", "jpg", "jpeg"],
+            help="Yüklenmezse proje klasöründeki logo dosyası veya yerleşik İstanbul İl Sağlık Müdürlüğü anteti kullanılır.",
+        )
+        raw_logo_bytes = uploaded_logo_file.getvalue() if uploaded_logo_file is not None else None
+        resolved_logo_bytes, logo_source_label = resolve_header_logo_bytes(raw_logo_bytes)
+        active_pdf_logo_bytes = resolved_logo_bytes if show_pdf_logo else None
+
+        if show_pdf_logo and resolved_logo_bytes:
+            st.image(resolved_logo_bytes, caption=f"Aktif Antet: {logo_source_label}", use_container_width=True)
+
     if not uploaded_files:
         st.info(
             "Analize başlamak için sol menüden bir veya birden fazla Excel dosyası yükleyin."
@@ -1548,7 +1742,7 @@ def main():
     max_date = raw_df["Tarih"].max()
 
     with st.sidebar:
-        st.header("2. Filtre ve Rapor Ayarları")
+        st.header("3. Filtre ve Rapor Ayarları")
         date_range = st.date_input(
             "Tarih Aralığı",
             value=(min_date, max_date),
@@ -1836,6 +2030,7 @@ def main():
         kurum_summary=kurum_summary,
         daily_summary=daily_summary,
         meta_info=pdf_meta,
+        logo_bytes=active_pdf_logo_bytes,
     )
 
     dl_col1, dl_col2 = st.columns(2)
@@ -1974,7 +2169,9 @@ def main():
         )
 
         ilce_excel_bytes = build_ilce_excel_export(ilce_summary)
-        ilce_pdf_bytes = build_ilce_pdf_export(ilce_summary, pdf_meta)
+        ilce_pdf_bytes = build_ilce_pdf_export(
+            ilce_summary, pdf_meta, logo_bytes=active_pdf_logo_bytes
+        )
 
         ilce_dl1, ilce_dl2 = st.columns(2)
         with ilce_dl1:
@@ -2092,7 +2289,6 @@ def main():
             "Kayıt saati 17:00 ve sonrası olan işlemler esnek çalışma / ek mesai kapsamında ayrı değerlendirilir."
         )
 
-        # Saatlik Çekim Yoğunluğu Grafiği
         hourly_df = (
             filtered_df.groupby(["Saat", "Mesai Dilimi"], as_index=False)
             .agg(Islem_Sayisi=("Erişim Numarası", "count"))
@@ -2302,6 +2498,7 @@ def main():
                 kurum_summary=kurum_summary,
                 sorted_dates=sorted_dates,
                 date_range_str=date_range_str,
+                logo_bytes=active_pdf_logo_bytes,
             )
             safe_kurum_slug = re.sub(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]+", "_", selected_scorecard_kurum)[:45]
             st.download_button(
