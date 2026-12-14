@@ -3,6 +3,7 @@ import io
 import math
 import os
 import re
+import zipfile
 from datetime import datetime
 
 import matplotlib
@@ -16,7 +17,7 @@ from PIL import Image as PILImage, ImageDraw, ImageFont
 import plotly.express as px
 import plotly.graph_objects as go
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
@@ -153,6 +154,7 @@ HOSPITAL_DISTRICT_FALLBACKS = [
     ("HAYDARPAŞA", "Üsküdar"),
     ("SİYAMİ ERSEK", "Üsküdar"),
     ("ZEYNEP KAMİL", "Üsküdar"),
+    ("ABDÜLHAMİD HAN", "Üsküdar"),
     ("KANUNİ SULTAN SÜLEYMAN", "Küçükçekmece"),
     ("MEHMET AKİF ERSOY", "Küçükçekmece"),
     ("YEDİKULE", "Zeytinburnu"),
@@ -160,10 +162,17 @@ HOSPITAL_DISTRICT_FALLBACKS = [
     ("SAMATYA", "Fatih"),
     ("İSTANBUL EĞİTİM VE ARAŞTIRMA", "Fatih"),
     ("HASEKİ", "Fatih"),
+    ("BEZMİALEM", "Fatih"),
+    ("CERRAHPAŞA", "Fatih"),
+    ("İSTANBUL TIP FAKÜLTESİ", "Fatih"),
     ("BALTALİMANI", "Sarıyer"),
     ("İSTİNYE", "Sarıyer"),
     ("LÜTFİYE NURİ BURAT", "Sultangazi"),
+    ("LÜTFİ KIRDAR", "Kartal"),
+    ("KOŞUYOLU", "Kartal"),
     ("YAKACIK", "Kartal"),
+    ("SADİ KONUK", "Bakırköy"),
+    ("MAZHAR OSMAN", "Bakırköy"),
     ("TAKSİM", "Beyoğlu"),
 ]
 
@@ -221,7 +230,6 @@ def generate_default_header_banner_bytes() -> bytes:
     draw.line((cx, cy - 18, cx, cy + 22), fill=crimson, width=3)
     draw.arc((cx - 16, cy - 10, cx + 16, cy + 6), start=190, end=350, fill=crimson, width=2)
 
-    # Kurum başlık metinleri
     def _draw_centered(y_pos: int, text: str, fnt, fill_col):
         bbox = draw.textbbox((0, 0), text, font=fnt)
         tw = bbox[2] - bbox[0]
@@ -286,7 +294,7 @@ def resolve_header_logo_bytes(uploaded_logo_bytes: bytes | None = None) -> tuple
 
 
 def make_reportlab_logo_flowable(
-    logo_bytes: bytes, max_width: float, max_height: float
+    logo_bytes: bytes | None, max_width: float, max_height: float
 ) -> RLImage | None:
     """Logo baytlarını en-boy oranını koruyarak ReportLab Image nesnesine dönüştürür."""
     if not logo_bytes:
@@ -336,7 +344,7 @@ def extract_district(kurum_name: str) -> str:
     up = str(kurum_name).replace("i", "İ").replace("ı", "I").upper()
     up = re.sub(r"\s+", " ", up).strip()
 
-    m = re.match(r"^İSTANBUL\s+([A-ZÇĞİÖŞÜ]+)\s+İLÇE\s+SAĞLIK\s+MÜDÜRLÜĞÜ", up)
+    m = re.match(r"^(?:T\.C\.\s*SAĞLIK\s+BAKANLIĞI\s+)?İSTANBUL\s+([A-ZÇĞİÖŞÜ]+)\s+İLÇE\s+SAĞLIK\s+MÜDÜRLÜĞÜ", up)
     if m:
         raw_ilce = m.group(1)
         if raw_ilce == "EYÜP":
@@ -359,7 +367,7 @@ def extract_district(kurum_name: str) -> str:
 
 
 def classify_institution(name: str) -> str:
-    upper_name = name.upper()
+    upper_name = name.replace("i", "İ").replace("ı", "I").upper()
     if "MOBİL" in upper_name:
         return "Mobil Tarama"
     if "KANSER ERKEN TEŞHİS" in upper_name or "KETEM" in upper_name:
@@ -420,7 +428,7 @@ def format_short_kurum_name(raw_name: str) -> str:
     s = re.sub(r"\s+", " ", str(raw_name)).strip()
     up = s.replace("i", "İ").replace("ı", "I").upper()
 
-    m = re.match(r"^İSTANBUL\s+(.+?)\s+İLÇE\s+SAĞLIK\s+MÜDÜRLÜĞÜ[İI]?\s*(.*)$", up)
+    m = re.match(r"^(?:T\.C\.\s*SAĞLIK\s+BAKANLIĞI\s+)?İSTANBUL\s+(.+?)\s+İLÇE\s+SAĞLIK\s+MÜDÜRLÜĞÜ[İI]?\s*(.*)$", up)
     if m:
         ilce = m.group(1).strip()
         sub = m.group(2).strip()
@@ -579,6 +587,16 @@ def _get_daily_heatmap_css(val: float, vmin: float, vmax: float) -> str:
     )
 
 
+def _parse_tr_datetime(series: pd.Series) -> pd.Series:
+    """Türkçe GG.AA.YYYY SS:DD ve standart ISO tarih biçimlerini güvenli biçimde ayrıştırır."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    try:
+        return pd.to_datetime(series, dayfirst=True, format="mixed", errors="coerce")
+    except TypeError:
+        return pd.to_datetime(series, dayfirst=True, errors="coerce")
+
+
 @st.cache_data(show_spinner=False)
 def load_and_clean_files(
     uploaded_files_bytes: list[tuple[str, bytes]], drop_duplicates: bool
@@ -594,6 +612,9 @@ def load_and_clean_files(
                 sheet_name=sheet,
                 usecols=lambda col: str(col).strip() in ALLOWED_READ_COLUMNS,
             )
+            if df_sheet.empty and len(df_sheet.columns) == 0:
+                continue
+
             df_sheet.columns = [str(c).strip() for c in df_sheet.columns]
             missing = [col for col in REQUIRED_COLUMNS if col not in df_sheet.columns]
             if missing:
@@ -614,8 +635,8 @@ def load_and_clean_files(
     if drop_duplicates:
         df = df.drop_duplicates(subset=["Erişim Numarası"], keep="first").copy()
 
-    df["Kayıt Tarihi"] = pd.to_datetime(df["Kayıt Tarihi"], errors="coerce")
-    df["İptal Tarihi"] = pd.to_datetime(df["İptal Tarihi"], errors="coerce")
+    df["Kayıt Tarihi"] = _parse_tr_datetime(df["Kayıt Tarihi"])
+    df["İptal Tarihi"] = _parse_tr_datetime(df["İptal Tarihi"])
     df = df.dropna(subset=["Kayıt Tarihi"]).copy()
 
     df["Tarih"] = df["Kayıt Tarihi"].dt.date
@@ -629,6 +650,8 @@ def load_and_clean_files(
 
     if "Hasta Yaşı" in df.columns:
         df["Hasta Yaşı"] = pd.to_numeric(df["Hasta Yaşı"], errors="coerce")
+    else:
+        df["Hasta Yaşı"] = pd.Series(dtype="float64")
 
     return df
 
@@ -688,7 +711,7 @@ def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) ->
         ws.column_dimensions[col_letter].width = min(max(max_len + 3, 11), 54)
 
 
-def prepare_ilce_export_df(ilce_summary: pd.DataFrame) -> pd.DataFrame:
+def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | None = None) -> pd.DataFrame:
     df_out = ilce_summary.rename(
         columns={
             "Kurum_Sayisi": "Kurum Sayısı",
@@ -708,7 +731,10 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame) -> pd.DataFrame:
     tot_aktif = int(df_out["Aktif İşlem"].sum())
     tot_iptal = int(df_out["İptal Sayısı"].sum())
     tot_iptal_orani = round((tot_iptal / tot_kayit * 100), 2) if tot_kayit > 0 else 0.0
-    max_gun = int(df_out["Aktif Gün"].max()) if not df_out.empty else 0
+    if total_unique_days is not None:
+        max_gun = int(total_unique_days)
+    else:
+        max_gun = int(df_out["Aktif Gün"].max()) if not df_out.empty else 0
     tot_gunluk_ort = round((tot_aktif / max_gun), 1) if max_gun > 0 else 0.0
     tot_ek_mesai = int(df_out["17:00+ Ek Mesai"].sum())
     tot_pay = round(float(df_out["Toplam Pay (%)"].sum()), 2)
@@ -732,24 +758,27 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([df_out, total_row], ignore_index=True)
 
 
-def build_ilce_excel_export(ilce_summary: pd.DataFrame) -> bytes:
+@st.cache_data(show_spinner=False)
+def build_ilce_excel_export(ilce_summary: pd.DataFrame, total_unique_days: int) -> bytes:
     output = io.BytesIO()
-    export_df = prepare_ilce_export_df(ilce_summary)
+    export_df = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days)
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         export_df.to_excel(writer, sheet_name="Ilce_Bazli_Ozet", index=False)
         style_worksheet(writer.sheets["Ilce_Bazli_Ozet"], freeze_cell="B2", bold_last_row=True)
     return output.getvalue()
 
 
+@st.cache_data(show_spinner=False)
 def build_ilce_pdf_export(
     ilce_summary: pd.DataFrame,
+    total_unique_days: int,
     meta_info: dict,
     logo_bytes: bytes | None = None,
 ) -> bytes:
     font_regular, font_bold = register_pdf_fonts()
     buffer = io.BytesIO()
 
-    page_w, page_h = landscape(A4)
+    page_w, _ = landscape(A4)
     margin = 12 * mm
     usable_w = page_w - 2 * margin
 
@@ -801,7 +830,7 @@ def build_ilce_pdf_export(
         ]
     )
 
-    export_df = prepare_ilce_export_df(ilce_summary)
+    export_df = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days)
     headers = [
         "Sıra",
         "İlçe",
@@ -892,9 +921,12 @@ def build_ilce_pdf_export(
     return buffer.getvalue()
 
 
+@st.cache_data(show_spinner=False)
 def build_excel_export(
     pivot_df: pd.DataFrame,
     kurum_summary: pd.DataFrame,
+    ilce_summary: pd.DataFrame,
+    total_unique_days: int,
     daily_summary: pd.DataFrame,
     type_summary: pd.DataFrame,
     shift_kurum_summary: pd.DataFrame,
@@ -918,6 +950,9 @@ def build_excel_export(
             }
         )
         kurum_export.to_excel(writer, sheet_name="Kurum_Ozeti", index=False)
+
+        ilce_export = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days)
+        ilce_export.to_excel(writer, sheet_name="Ilce_Ozeti", index=False)
 
         daily_export = daily_summary[
             ["Tarih_Str", "Gün Adı", "Aktif_Islem", "Iptal_Sayisi", "Toplam_Kayit", "Aktif_Kurum_Sayisi"]
@@ -959,6 +994,7 @@ def build_excel_export(
 
         style_worksheet(writer.sheets["Kurum_Gun_Matrisi"], freeze_cell="B2", bold_last_row=True)
         style_worksheet(writer.sheets["Kurum_Ozeti"], freeze_cell="B2", bold_last_row=False)
+        style_worksheet(writer.sheets["Ilce_Ozeti"], freeze_cell="B2", bold_last_row=True)
         style_worksheet(writer.sheets["Gunluk_Ozet"], freeze_cell="B2", bold_last_row=False)
         style_worksheet(writer.sheets["Kurum_Turu_Ozeti"], freeze_cell="B2", bold_last_row=False)
         style_worksheet(writer.sheets["Mesai_Saatlik_Analizi"], freeze_cell="B2", bold_last_row=False)
@@ -966,6 +1002,7 @@ def build_excel_export(
     return output.getvalue()
 
 
+@st.cache_data(show_spinner=False)
 def build_pdf_export(
     pivot_df: pd.DataFrame,
     sorted_dates: list[str],
@@ -977,7 +1014,7 @@ def build_pdf_export(
     font_regular, font_bold = register_pdf_fonts()
     buffer = io.BytesIO()
 
-    page_w, page_h = landscape(A4)
+    page_w, _ = landscape(A4)
     margin = 12 * mm
     usable_width = page_w - 2 * margin
 
@@ -1369,6 +1406,7 @@ def _create_scorecard_chart(
     return img_buf
 
 
+@st.cache_data(show_spinner=False)
 def build_kurum_scorecard_pdf(
     selected_kurum: str,
     base_filtered: pd.DataFrame,
@@ -1381,7 +1419,7 @@ def build_kurum_scorecard_pdf(
     font_regular, font_bold = register_pdf_fonts()
     buffer = io.BytesIO()
 
-    page_w, page_h = A4  # 210mm x 297mm (Tek sayfa dikey kurumsal karne)
+    page_w, _ = A4  # 210mm x 297mm (Tek sayfa dikey kurumsal karne)
     margin_lr = 12 * mm
     margin_tb = 9 * mm
     usable_w = page_w - 2 * margin_lr
@@ -1466,7 +1504,7 @@ def build_kurum_scorecard_pdf(
 
     elements = []
 
-    # 0. Kurumsal Üst Antet / Logo (Varsa veya Varsayılan Antet Aktifse)
+    # 0. Kurumsal Üst Antet / Logo
     logo_img = make_reportlab_logo_flowable(logo_bytes, max_width=usable_w, max_height=31 * mm)
     has_logo = logo_img is not None
     if has_logo:
@@ -1505,7 +1543,7 @@ def build_kurum_scorecard_pdf(
     elements.append(banner_table)
     elements.append(Spacer(1, 2.8 * mm))
 
-    # 2. 6'lı KPI Özeti (İl sıralamasında yalnızca kurum sırası yer alır)
+    # 2. 6'lı KPI Özeti
     kpi_rows = [
         [
             Paragraph("Toplam Aktif İşlem", kpi_hdr_style),
@@ -1570,28 +1608,29 @@ def build_kurum_scorecard_pdf(
         inst_hourly_series=inst_hourly_series,
         inst_daily_avg=inst_daily_avg,
     )
-    chart_h = 44 * mm if has_logo else 52 * mm
+    chart_h = 42 * mm if has_logo else 50 * mm
     chart_img = RLImage(chart_buf, width=usable_w, height=chart_h)
     elements.append(chart_img)
     elements.append(Spacer(1, 2.0 * mm))
 
-    # 4. Günlük İşlem Dökümü (Tek sayfaya sığması için 3 yan yana sütun bloğu)
+    # 4. Günlük İşlem Dökümü (Tek sayfaya sığması için 3 veya 4 yan yana sütun bloğu)
     elements.append(Paragraph("2. Dönem İçi Günlük İşlem Dökümü (Aktif / İptal)", sec_style))
 
     n_days = len(daily_records)
-    n_rows = max(1, (n_days + 2) // 3)
-    grid_headers = ["Tarih", "Aktif", "İptal", "Tarih", "Aktif", "İptal", "Tarih", "Aktif", "İptal"]
+    num_blocks = 4 if n_days > 45 else 3
+    n_rows = max(1, (n_days + num_blocks - 1) // num_blocks)
+    grid_headers = ["Tarih", "Aktif", "İptal"] * num_blocks
     grid_rows = [grid_headers]
 
     for r in range(n_rows):
         row_cells = []
-        for c in range(3):
+        for c in range(num_blocks):
             idx = c * n_rows + r
             if idx < n_days:
                 rec = daily_records[idx]
                 row_cells.extend(
                     [
-                        rec["Tarih_Str"],
+                        rec["Tarih_Str"][:5] if num_blocks == 4 else rec["Tarih_Str"],
                         str(rec["Aktif_Islem"]),
                         str(rec["Iptal_Islem"]) if rec["Iptal_Islem"] > 0 else "-",
                     ]
@@ -1600,29 +1639,31 @@ def build_kurum_scorecard_pdf(
                 row_cells.extend(["", "", ""])
         grid_rows.append(row_cells)
 
-    block_w = usable_w / 3.0
-    grid_col_widths = [block_w * 0.46, block_w * 0.29, block_w * 0.25] * 3
+    block_w = usable_w / float(num_blocks)
+    grid_col_widths = [block_w * 0.46, block_w * 0.29, block_w * 0.25] * num_blocks
+    grid_font_size = 6.0 if num_blocks == 4 else 6.5
+    grid_pad = 1.6 if n_rows > 12 else 2.0
+
+    grid_style_cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), font_bold),
+        ("FONTSIZE", (0, 0), (-1, 0), grid_font_size),
+        ("FONTNAME", (0, 1), (-1, -1), font_regular),
+        ("FONTSIZE", (0, 1), (-1, -1), grid_font_size),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+        ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
+        ("TOPPADDING", (0, 0), (-1, -1), grid_pad),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), grid_pad),
+    ]
+    for b_idx in range(num_blocks - 1):
+        sep_col = (b_idx + 1) * 3 - 1
+        grid_style_cmds.append(("LINEAFTER", (sep_col, 0), (sep_col, -1), 0.9, colors.HexColor("#829AB1")))
+
     grid_tbl = Table(grid_rows, colWidths=grid_col_widths)
-    grid_tbl.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("FONTNAME", (0, 0), (-1, 0), font_bold),
-                ("FONTSIZE", (0, 0), (-1, 0), 6.6),
-                ("FONTNAME", (0, 1), (-1, -1), font_regular),
-                ("FONTSIZE", (0, 1), (-1, -1), 6.6),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-                ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
-                ("LINEAFTER", (2, 0), (2, -1), 0.9, colors.HexColor("#829AB1")),
-                ("LINEAFTER", (5, 0), (5, -1), 0.9, colors.HexColor("#829AB1")),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.0),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0),
-            ]
-        )
-    )
+    grid_tbl.setStyle(TableStyle(grid_style_cmds))
     elements.append(grid_tbl)
     elements.append(Spacer(1, 2.5 * mm))
 
@@ -1674,6 +1715,33 @@ def build_kurum_scorecard_pdf(
 
     doc.build(elements, onFirstPage=draw_scorecard_footer, onLaterPages=draw_scorecard_footer)
     return buffer.getvalue()
+
+
+@st.cache_data(show_spinner=False)
+def build_all_scorecards_zip(
+    kurum_list: list[str],
+    base_filtered: pd.DataFrame,
+    kurum_summary: pd.DataFrame,
+    sorted_dates: list[str],
+    date_range_str: str,
+    file_date_suffix: str,
+    logo_bytes: bytes | None = None,
+) -> bytes:
+    """Listelenen tüm kurumların tek sayfalık PDF karnelerini tek bir ZIP arşivinde toplar."""
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, k_name in enumerate(kurum_list, start=1):
+            pdf_data = build_kurum_scorecard_pdf(
+                selected_kurum=k_name,
+                base_filtered=base_filtered,
+                kurum_summary=kurum_summary,
+                sorted_dates=sorted_dates,
+                date_range_str=date_range_str,
+                logo_bytes=logo_bytes,
+            )
+            slug = re.sub(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]+", "_", k_name).strip("_")[:50]
+            zf.writestr(f"{idx:02d}_{slug}_{file_date_suffix}.pdf", pdf_data)
+    return zip_buf.getvalue()
 
 
 def main():
@@ -1740,58 +1808,65 @@ def main():
 
     min_date = raw_df["Tarih"].min()
     max_date = raw_df["Tarih"].max()
+    kurum_types = sorted(raw_df["Kurum Tipi"].unique().tolist())
+    shift_options = [SHIFT_IN_HOURS, SHIFT_AFTER_17, SHIFT_BEFORE_8]
+    all_kurums = sorted(raw_df["Kurum"].unique().tolist())
 
     with st.sidebar:
         st.header("3. Filtre ve Rapor Ayarları")
-        date_range = st.date_input(
-            "Tarih Aralığı",
-            value=(min_date, max_date),
-            min_value=min_date,
-            max_value=max_date,
-        )
+        with st.form("report_filter_form"):
+            date_range = st.date_input(
+                "Tarih Aralığı",
+                value=(min_date, max_date),
+                min_value=min_date,
+                max_value=max_date,
+            )
 
-        status_choice = st.radio(
-            "İşlem Durumu Kapsamı",
-            options=[
-                "Yalnızca Aktif İşlemler (İptaller Hariç)",
-                "Tüm Kayıtlar (Aktif + İptal)",
-                "Yalnızca İptal Edilen Kayıtlar",
-            ],
-            index=0,
-        )
+            status_choice = st.radio(
+                "İşlem Durumu Kapsamı",
+                options=[
+                    "Yalnızca Aktif İşlemler (İptaller Hariç)",
+                    "Tüm Kayıtlar (Aktif + İptal)",
+                    "Yalnızca İptal Edilen Kayıtlar",
+                ],
+                index=0,
+            )
 
-        kurum_types = sorted(raw_df["Kurum Tipi"].unique().tolist())
-        selected_types = st.multiselect(
-            "Kurum Türü",
-            options=kurum_types,
-            default=kurum_types,
-        )
+            selected_types = st.multiselect(
+                "Kurum Türü",
+                options=kurum_types,
+                default=kurum_types,
+            )
 
-        day_filter = st.selectbox(
-            "Gün Türü",
-            options=["Tüm Günler", "Yalnızca Hafta İçi", "Yalnızca Hafta Sonu"],
-            index=0,
-        )
+            day_filter = st.selectbox(
+                "Gün Türü",
+                options=["Tüm Günler", "Yalnızca Hafta İçi", "Yalnızca Hafta Sonu"],
+                index=0,
+            )
 
-        shift_options = [SHIFT_IN_HOURS, SHIFT_AFTER_17, SHIFT_BEFORE_8]
-        selected_shifts = st.multiselect(
-            "Çalışma Saat Dilimi",
-            options=shift_options,
-            default=shift_options,
-        )
+            selected_shifts = st.multiselect(
+                "Çalışma Saat Dilimi",
+                options=shift_options,
+                default=shift_options,
+            )
 
-        all_kurums = sorted(raw_df["Kurum"].unique().tolist())
-        selected_kurums = st.multiselect(
-            "Kurum Filtresi (Boş bırakılırsa tümü)",
-            options=all_kurums,
-            default=[],
-        )
+            selected_kurums = st.multiselect(
+                "Kurum Filtresi (Boş bırakılırsa tümü)",
+                options=all_kurums,
+                default=[],
+            )
 
-        sort_mode = st.selectbox(
-            "Matris Sıralama Ölçütü",
-            options=["Toplam İşlem (Azalan)", "Günlük Ortalama (Azalan)", "Kurum Adı (A-Z)"],
-            index=0,
-        )
+            sort_mode = st.selectbox(
+                "Matris Sıralama Ölçütü",
+                options=["Toplam İşlem (Azalan)", "Günlük Ortalama (Azalan)", "Kurum Adı (A-Z)"],
+                index=0,
+            )
+
+            st.form_submit_button(
+                "Filtreleri Uygula",
+                type="primary",
+                use_container_width=True,
+            )
 
     if isinstance(date_range, tuple) and len(date_range) == 2:
         start_date, end_date = date_range
@@ -1892,22 +1967,27 @@ def main():
     )
     pivot_with_total = pd.concat([pivot_df, total_row])
 
+    # Hızlı toplulaştırma için yardımcı bayrak sütunları
+    base_filtered["_is_aktif"] = (base_filtered["Durum"] == "Aktif").astype(int)
+    base_filtered["_is_iptal"] = (base_filtered["Durum"] == "İptal").astype(int)
+    base_filtered["_is_ek_mesai_aktif"] = (
+        (base_filtered["Durum"] == "Aktif") & (base_filtered["Saat"] >= 17)
+    ).astype(int)
+
     # Kurum Özeti Tablosu (base_filtered üzerinden aktif + iptal kıyaslamalı)
     kurum_summary = (
-        base_filtered.groupby(["Kurum", "Kurum Tipi"], as_index=False)
+        base_filtered.groupby(["Kurum", "Kurum Tipi", "İlçe"], as_index=False)
         .agg(
             Toplam_Kayit=("Erişim Numarası", "count"),
-            Aktif_Islem=("Durum", lambda s: (s == "Aktif").sum()),
-            Iptal_Sayisi=("Durum", lambda s: (s == "İptal").sum()),
+            Aktif_Islem=("_is_aktif", "sum"),
+            Iptal_Sayisi=("_is_iptal", "sum"),
             Calisilan_Gun=("Tarih", "nunique"),
-            Ort_Hasta_Yasi=("Hasta Yaşı", "mean")
-            if "Hasta Yaşı" in base_filtered.columns
-            else ("Erişim Numarası", lambda s: None),
+            Ort_Hasta_Yasi=("Hasta Yaşı", "mean"),
         )
         .sort_values(by="Aktif_Islem", ascending=False)
     )
     kurum_summary["Iptal_Orani_%"] = (
-        kurum_summary["Iptal_Sayisi"] / kurum_summary["Toplam_Kayit"] * 100
+        kurum_summary["Iptal_Sayisi"] / kurum_summary["Toplam_Kayit"].replace(0, 1) * 100
     ).round(2)
     kurum_summary["Gunluk_Aktif_Ort"] = (
         kurum_summary["Aktif_Islem"] / kurum_summary["Calisilan_Gun"].replace(0, 1)
@@ -1918,8 +1998,9 @@ def main():
         if total_active_all > 0
         else 0.0
     )
-    if "Ort_Hasta_Yasi" in kurum_summary.columns:
-        kurum_summary["Ort_Hasta_Yasi"] = kurum_summary["Ort_Hasta_Yasi"].round(1)
+    kurum_summary["Ort_Hasta_Yasi"] = pd.to_numeric(
+        kurum_summary["Ort_Hasta_Yasi"], errors="coerce"
+    ).round(1)
 
     # İlçe Bazlı Özet Tablosu
     ilce_summary = (
@@ -1927,16 +2008,10 @@ def main():
         .agg(
             Kurum_Sayisi=("Kurum", "nunique"),
             Toplam_Kayit=("Erişim Numarası", "count"),
-            Aktif_Islem=("Durum", lambda s: (s == "Aktif").sum()),
-            Iptal_Sayisi=("Durum", lambda s: (s == "İptal").sum()),
+            Aktif_Islem=("_is_aktif", "sum"),
+            Iptal_Sayisi=("_is_iptal", "sum"),
             Calisilan_Gun=("Tarih", "nunique"),
-            Ek_Mesai_17_Sonrasi=(
-                "Erişim Numarası",
-                lambda s: (
-                    (base_filtered.loc[s.index, "Durum"] == "Aktif")
-                    & (base_filtered.loc[s.index, "Saat"] >= 17)
-                ).sum(),
-            ),
+            Ek_Mesai_17_Sonrasi=("_is_ek_mesai_aktif", "sum"),
         )
         .sort_values(by=["Aktif_Islem", "Toplam_Kayit"], ascending=[False, False])
     )
@@ -1951,14 +2026,15 @@ def main():
         if total_active_all > 0
         else 0.0
     )
+    total_unique_days_in_scope = int(base_filtered["Tarih"].nunique())
 
     # Gün Bazlı Özet Tablosu
     daily_summary = (
         base_filtered.groupby(["Tarih", "Gün Adı"], as_index=False)
         .agg(
             Toplam_Kayit=("Erişim Numarası", "count"),
-            Aktif_Islem=("Durum", lambda s: (s == "Aktif").sum()),
-            Iptal_Sayisi=("Durum", lambda s: (s == "İptal").sum()),
+            Aktif_Islem=("_is_aktif", "sum"),
+            Iptal_Sayisi=("_is_iptal", "sum"),
             Aktif_Kurum_Sayisi=("Kurum", "nunique"),
         )
         .sort_values(by="Tarih")
@@ -1971,13 +2047,13 @@ def main():
         .agg(
             Kurum_Sayisi=("Kurum", "nunique"),
             Toplam_Kayit=("Erişim Numarası", "count"),
-            Aktif_Islem=("Durum", lambda s: (s == "Aktif").sum()),
-            Iptal_Sayisi=("Durum", lambda s: (s == "İptal").sum()),
+            Aktif_Islem=("_is_aktif", "sum"),
+            Iptal_Sayisi=("_is_iptal", "sum"),
         )
         .sort_values(by="Aktif_Islem", ascending=False)
     )
     type_summary["Iptal_Orani_%"] = (
-        type_summary["Iptal_Sayisi"] / type_summary["Toplam_Kayit"] * 100
+        type_summary["Iptal_Sayisi"] / type_summary["Toplam_Kayit"].replace(0, 1) * 100
     ).round(2)
     type_summary["Pay_%"] = (
         (type_summary["Aktif_Islem"] / total_active_all * 100).round(2)
@@ -1985,7 +2061,7 @@ def main():
         else 0.0
     )
 
-    # Mesai ve 17:00 Sonrası Ek Mesai Özeti (Kurum Türü ve Kurum Bazlı)
+    # Mesai ve 17:00 Sonrası Ek Mesai Özeti
     shift_kurum_summary = (
         filtered_df.groupby("Kurum Tipi", as_index=False)
         .agg(
@@ -2003,11 +2079,14 @@ def main():
     ).round(2)
 
     date_range_str = f"{start_date.strftime('%d.%m.%Y')} - {end_date.strftime('%d.%m.%Y')}"
+    file_date_suffix = f"{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
 
-    # Rapor Çıktı İndirme Barı (Excel + Genel PDF)
+    # Rapor Çıktı İndirme Barı (Önbellekli Excel + Genel PDF)
     excel_bytes = build_excel_export(
         pivot_with_total,
         kurum_summary,
+        ilce_summary,
+        total_unique_days_in_scope,
         daily_summary,
         type_summary,
         shift_kurum_summary,
@@ -2038,7 +2117,7 @@ def main():
         st.download_button(
             label="Biçimlendirilmiş Excel Raporunu İndir (.xlsx)",
             data=excel_bytes,
-            file_name=f"Mamografi_Islem_Raporu_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.xlsx",
+            file_name=f"Mamografi_Islem_Raporu_{file_date_suffix}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary",
             use_container_width=True,
@@ -2047,7 +2126,7 @@ def main():
         st.download_button(
             label="Yazdırılabilir Genel PDF Raporunu İndir (.pdf)",
             data=pdf_bytes,
-            file_name=f"Mamografi_Islem_Raporu_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.pdf",
+            file_name=f"Mamografi_Islem_Raporu_{file_date_suffix}.pdf",
             mime="application/pdf",
             use_container_width=True,
         )
@@ -2168,9 +2247,9 @@ def main():
             f"Tarih Aralığı: {date_range_str} | Toplam {len(ilce_summary)} ilçe / bölge listelenmektedir."
         )
 
-        ilce_excel_bytes = build_ilce_excel_export(ilce_summary)
+        ilce_excel_bytes = build_ilce_excel_export(ilce_summary, total_unique_days_in_scope)
         ilce_pdf_bytes = build_ilce_pdf_export(
-            ilce_summary, pdf_meta, logo_bytes=active_pdf_logo_bytes
+            ilce_summary, total_unique_days_in_scope, pdf_meta, logo_bytes=active_pdf_logo_bytes
         )
 
         ilce_dl1, ilce_dl2 = st.columns(2)
@@ -2178,7 +2257,7 @@ def main():
             st.download_button(
                 label="İlçe Bazlı Özeti Excel İndir (.xlsx)",
                 data=ilce_excel_bytes,
-                file_name=f"Ilce_Bazli_Mamografi_Ozeti_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.xlsx",
+                file_name=f"Ilce_Bazli_Mamografi_Ozeti_{file_date_suffix}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
                 use_container_width=True,
@@ -2187,12 +2266,12 @@ def main():
             st.download_button(
                 label="İlçe Bazlı Özeti PDF İndir (.pdf)",
                 data=ilce_pdf_bytes,
-                file_name=f"Ilce_Bazli_Mamografi_Ozeti_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.pdf",
+                file_name=f"Ilce_Bazli_Mamografi_Ozeti_{file_date_suffix}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
 
-        ilce_display = prepare_ilce_export_df(ilce_summary)
+        ilce_display = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days_in_scope)
         st.dataframe(ilce_display, use_container_width=True, height=540, hide_index=True)
 
         ilce_chart_df = ilce_summary.sort_values(by="Aktif_Islem", ascending=True)
@@ -2423,8 +2502,8 @@ def main():
                     "Günlük Hedef Çekim Sayısı",
                     min_value=1,
                     max_value=500,
-                    value=25,
-                    step=5,
+                    value=36,
+                    step=1,
                 )
                 active_day_span = max(len(sorted_dates), 1)
                 computed_threshold = int(daily_target * active_day_span)
@@ -2433,7 +2512,7 @@ def main():
                     "Dönem Toplam İşlem Eşiği",
                     min_value=1,
                     max_value=10000,
-                    value=150,
+                    value=180,
                     step=10,
                 )
         with col_c3:
@@ -2482,7 +2561,7 @@ def main():
         )
 
         available_scorecard_kurums = kurum_summary["Kurum"].tolist()
-        col_sc1, col_sc2 = st.columns([2.2, 1])
+        col_sc1, col_sc2, col_sc3 = st.columns([2.0, 1.1, 1.1])
         with col_sc1:
             selected_scorecard_kurum = st.selectbox(
                 "Karne Oluşturulacak Kurumu Seçin",
@@ -2502,13 +2581,48 @@ def main():
             )
             safe_kurum_slug = re.sub(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]+", "_", selected_scorecard_kurum)[:45]
             st.download_button(
-                label="Kurum Karnesini İndir (1 Sayfa PDF)",
+                label="Seçili Kurum Karnesi (.pdf)",
                 data=scorecard_pdf_bytes,
-                file_name=f"Kurum_Karnesi_{safe_kurum_slug}_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.pdf",
+                file_name=f"Kurum_Karnesi_{safe_kurum_slug}_{file_date_suffix}.pdf",
                 mime="application/pdf",
                 type="primary",
                 use_container_width=True,
             )
+        with col_sc3:
+            st.write("")
+            st.write("")
+            if st.button(
+                f"Tüm Karneleri Hazırla ({len(available_scorecard_kurums)} Kurum)",
+                use_container_width=True,
+            ):
+                with st.spinner("Tüm kurumların PDF karneleri paketleniyor..."):
+                    st.session_state["batch_zip_bytes"] = build_all_scorecards_zip(
+                        kurum_list=available_scorecard_kurums,
+                        base_filtered=base_filtered,
+                        kurum_summary=kurum_summary,
+                        sorted_dates=sorted_dates,
+                        date_range_str=date_range_str,
+                        file_date_suffix=file_date_suffix,
+                        logo_bytes=active_pdf_logo_bytes,
+                    )
+                    st.session_state["batch_zip_key"] = (
+                        len(available_scorecard_kurums),
+                        date_range_str,
+                        show_pdf_logo,
+                    )
+
+            if (
+                "batch_zip_bytes" in st.session_state
+                and st.session_state.get("batch_zip_key")
+                == (len(available_scorecard_kurums), date_range_str, show_pdf_logo)
+            ):
+                st.download_button(
+                    label="Toplu Karneleri İndir (.zip)",
+                    data=st.session_state["batch_zip_bytes"],
+                    file_name=f"Tum_Kurum_Karneleri_{file_date_suffix}.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
 
         # Ekranda Önizleme Özeti
         sc_all = base_filtered[base_filtered["Kurum"] == selected_scorecard_kurum]
