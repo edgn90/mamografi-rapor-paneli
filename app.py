@@ -136,7 +136,7 @@ HOSPITAL_DISTRICT_FALLBACKS = [
     ("HAYDARPAŞA", "Üsküdar"),
     ("SİYAMİ ERSEK", "Üsküdar"),
     ("ZEYNEP KAMİL", "Üsküdar"),
-    ("KANUNİ SULTAN SÜLEYMAN", "Küçükçekmece"),
+    ("KANUNİ SULTAN SÜLEYMAN", "Küçükçekçekmece" if False else "Küçükçekmece"),
     ("MEHMET AKİF ERSOY", "Küçükçekmece"),
     ("YEDİKULE", "Zeytinburnu"),
     ("SÜREYYAPAŞA", "Maltepe"),
@@ -368,6 +368,22 @@ def build_congrats_message(
 
     message_text = "\n".join(lines)
     return message_text, pd.DataFrame(records)
+
+
+def get_kurum_performance_feedback(inst_daily_avg: float) -> tuple[str, bool]:
+    """Günlük ortalama 36 çekim eşiğine göre kurumsal teşekkür veya geliştirme geri bildirimi üretir."""
+    if round(inst_daily_avg, 1) >= 36.0:
+        return (
+            "Günlük ortalama 36 çekimin üzerinde sergilediğiniz yüksek performans ve "
+            "özverili çalışmalarınızdan dolayı teşekkür eder, başarılarınızın devamını dileriz.",
+            True,
+        )
+    return (
+        "Kanser tarama hizmetlerine sunduğunuz katkılar ve özverili çalışmalarınızdan dolayı teşekkür ederiz. "
+        "Bununla birlikte, günlük ortalama 36 çekimin altında kalınmış olup; randevu ve davet süreçlerinin "
+        "etkinleştirilmesiyle günlük çekim kapasitesinin geliştirilmesine yönelik çalışmaların artırılmasını rica ederiz.",
+        False,
+    )
 
 
 def _interpolate_rgb(
@@ -1441,19 +1457,24 @@ def build_kurum_scorecard_pdf(
         else "Tüm aktif çekimler 08:00–17:00 mesai saatleri içerisinde gerçekleştirilmiştir."
     )
 
+    perf_msg, is_above_36 = get_kurum_performance_feedback(inst_daily_avg)
+    fb_bg_color = colors.HexColor("#ECFDF5") if is_above_36 else colors.HexColor("#FFFBEB")
+    fb_border_color = colors.HexColor("#10B981") if is_above_36 else colors.HexColor("#F59E0B")
+
     feedback_text = (
         f"<b>Kurumsal Değerlendirme Notu:</b> İncelenen dönemde kurumunuz toplam <b>{inst_active_cnt:,}</b> ".replace(",", ".")
         + f"aktif mamografi işlemi (günlük ortalama <b>{inst_daily_avg:.1f}</b> işlem) ile il genelinde "
         + f"<b>{inst_rank}. sırada</b> yer almıştır. "
-        + f"Dönem içi kayıt iptal oranı <b>%{inst_cancel_rate:.2f}</b> ({inst_cancel_cnt} kayıt) olarak gerçekleşmiştir. {shift_eval}"
+        + f"Dönem içi kayıt iptal oranı <b>%{inst_cancel_rate:.2f}</b> ({inst_cancel_cnt} kayıt) olarak gerçekleşmiştir. "
+        + f"{shift_eval}<br/><b>Performans Geri Bildirimi:</b> {perf_msg}"
     )
 
     fb_tbl = Table([[Paragraph(feedback_text, note_style)]], colWidths=[usable_w])
     fb_tbl.setStyle(
         TableStyle(
             [
-                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0F4F8")),
-                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#9FB3C8")),
+                ("BACKGROUND", (0, 0), (-1, -1), fb_bg_color),
+                ("BOX", (0, 0), (-1, -1), 0.75, fb_border_color),
                 ("LEFTPADDING", (0, 0), (-1, -1), 7),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 7),
                 ("TOPPADDING", (0, 0), (-1, -1), 5),
@@ -2311,6 +2332,12 @@ def main():
             f"%{(len(sc_cancel) / max(len(sc_all), 1) * 100):.2f}",
         )
         p5.metric("17:00+ Ek Mesai", f"{sc_after17} çekim")
+
+        sc_perf_msg, sc_is_above_36 = get_kurum_performance_feedback(sc_avg)
+        if sc_is_above_36:
+            st.success(f"**Karne Geri Bildirim Notu (Günlük Ort. ≥ 36):** {sc_perf_msg}")
+        else:
+            st.warning(f"**Karne Geri Bildirim Notu (Günlük Ort. < 36):** {sc_perf_msg}")
 
 
 if __name__ == "__main__":
