@@ -325,6 +325,79 @@ def make_reportlab_logo_flowable(
         return None
 
 
+def make_scorecard_header_template(
+    logo_bytes: bytes | None, target_width: float, max_height: float = 55 * mm
+) -> tuple[Table | RLImage | None, float]:
+    """Kurum Performans Karnesi için sayfa genişliğinde (target_width) üst bilgi şablonu üretir."""
+    if not logo_bytes:
+        return None, 0.0
+    try:
+        pil_img = PILImage.open(io.BytesIO(logo_bytes))
+        if pil_img.mode not in ("RGB", "RGBA"):
+            pil_img = pil_img.convert("RGBA")
+
+        # Görsel çevresindeki gereksiz beyaz/şeffaf dış kenar boşluklarını kırpar
+        if pil_img.mode == "RGBA":
+            bg = PILImage.new("RGB", pil_img.size, (255, 255, 255))
+            bg.paste(pil_img, mask=pil_img.split()[3])
+            rgb_for_bbox = bg
+        else:
+            rgb_for_bbox = pil_img
+
+        gray = rgb_for_bbox.convert("L")
+        mask = gray.point(lambda p: 255 if p < 248 else 0)
+        bbox = mask.getbbox()
+        if bbox:
+            pad = 4
+            left = max(0, bbox[0] - pad)
+            top = max(0, bbox[1] - pad)
+            right = min(pil_img.width, bbox[2] + pad)
+            bottom = min(pil_img.height, bbox[3] + pad)
+            if (right - left) > 20 and (bottom - top) > 10:
+                pil_img = pil_img.crop((left, top, right, bottom))
+
+        px_w, px_h = pil_img.size
+        if px_w <= 0 or px_h <= 0:
+            return None, 0.0
+
+        clean_buf = io.BytesIO()
+        pil_img.save(clean_buf, format="PNG")
+        clean_buf.seek(0)
+
+        aspect = px_h / float(px_w)
+        draw_w = target_width
+        draw_h = draw_w * aspect
+
+        # Çok kare/dikey bir görsel yüklendiyse yüksekliği sınırlayıp tam genişlikte antet şeridine oturtur
+        if draw_h > max_height:
+            draw_h = max_height
+            draw_w = draw_h / aspect
+            rl_img = RLImage(clean_buf, width=draw_w, height=draw_h)
+            rl_img.hAlign = "CENTER"
+            header_box = Table([[rl_img]], colWidths=[target_width])
+            header_box.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+                        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                        ("TOPPADDING", (0, 0), (-1, -1), 2),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ("LINEBELOW", (0, 0), (-1, -1), 1.0, colors.HexColor("#1B365D")),
+                    ]
+                )
+            )
+            return header_box, draw_h + 5.0
+
+        rl_img = RLImage(clean_buf, width=draw_w, height=draw_h)
+        rl_img.hAlign = "CENTER"
+        return rl_img, draw_h
+    except Exception:
+        return None, 0.0
+
+
 def normalize_text(series: pd.Series) -> pd.Series:
     return (
         series.fillna("BELİRTİLMEMİŞ")
@@ -1421,7 +1494,8 @@ def build_kurum_scorecard_pdf(
 
     page_w, _ = A4  # 210mm x 297mm (Tek sayfa dikey kurumsal karne)
     margin_lr = 12 * mm
-    margin_tb = 9 * mm
+    margin_top = 6 * mm
+    margin_bottom = 8 * mm
     usable_w = page_w - 2 * margin_lr
 
     doc = SimpleDocTemplate(
@@ -1429,8 +1503,8 @@ def build_kurum_scorecard_pdf(
         pagesize=A4,
         leftMargin=margin_lr,
         rightMargin=margin_lr,
-        topMargin=margin_tb,
-        bottomMargin=margin_tb,
+        topMargin=margin_top,
+        bottomMargin=margin_bottom,
         title=f"Kurum Performans Karnesi - {selected_kurum}",
     )
 
@@ -1504,11 +1578,13 @@ def build_kurum_scorecard_pdf(
 
     elements = []
 
-    # 0. Kurumsal Üst Antet / Logo
-    logo_img = make_reportlab_logo_flowable(logo_bytes, max_width=usable_w, max_height=31 * mm)
-    has_logo = logo_img is not None
+    # 0. Sayfa Genişliğinde Kurumsal Üst Bilgi Şablonu (Antet)
+    header_template, header_h_pts = make_scorecard_header_template(
+        logo_bytes, target_width=usable_w, max_height=55 * mm
+    )
+    has_logo = header_template is not None
     if has_logo:
-        elements.append(logo_img)
+        elements.append(header_template)
         elements.append(Spacer(1, 2.2 * mm))
 
     # 1. Üst Kurumsal Başlık Bandı
@@ -1608,7 +1684,7 @@ def build_kurum_scorecard_pdf(
         inst_hourly_series=inst_hourly_series,
         inst_daily_avg=inst_daily_avg,
     )
-    chart_h = 42 * mm if has_logo else 50 * mm
+    chart_h = max(35 * mm, min(46 * mm, 76 * mm - header_h_pts * 0.42)) if has_logo else 50 * mm
     chart_img = RLImage(chart_buf, width=usable_w, height=chart_h)
     elements.append(chart_img)
     elements.append(Spacer(1, 2.0 * mm))
