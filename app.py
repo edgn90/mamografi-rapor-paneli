@@ -97,8 +97,9 @@ TURKISH_MONTHS = {
     12: "Aralık",
 }
 
-SHIFT_IN_HOURS = "Mesai İçi (08:00–17:00)"
-SHIFT_AFTER_17 = "17:00 Sonrası (Ek Mesai / Esnek Çalışma)"
+SHIFT_IN_HOURS = "Mesai İçi (08:00–12:00 / 13:00–17:00)"
+SHIFT_LUNCH_12_13 = "Öğle Arası (12:00–13:00 / Mesai Dışı)"
+SHIFT_AFTER_17 = "17:00 Sonrası (Ek Mesai / Mesai Dışı)"
 SHIFT_BEFORE_8 = "08:00 Öncesi (Mesai Dışı)"
 
 ISTANBUL_DISTRICTS = [
@@ -460,7 +461,9 @@ def classify_institution(name: str) -> str:
 
 
 def classify_shift(hour: int) -> str:
-    if 8 <= hour < 17:
+    if hour == 12:
+        return SHIFT_LUNCH_12_13
+    if (8 <= hour < 12) or (13 <= hour < 17):
         return SHIFT_IN_HOURS
     if hour >= 17:
         return SHIFT_AFTER_17
@@ -794,7 +797,7 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
             "Iptal_Orani_%": "İptal Oranı (%)",
             "Calisilan_Gun": "Aktif Gün",
             "Gunluk_Aktif_Ort": "Günlük Ort. Aktif",
-            "Ek_Mesai_17_Sonrasi": "17:00+ Ek Mesai",
+            "Mesai_Disi_Islem": "Mesai Dışı İşlem",
             "Pay_%": "Toplam Pay (%)",
         }
     ).copy()
@@ -809,7 +812,7 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
     else:
         max_gun = int(df_out["Aktif Gün"].max()) if not df_out.empty else 0
     tot_gunluk_ort = round((tot_aktif / max_gun), 1) if max_gun > 0 else 0.0
-    tot_ek_mesai = int(df_out["17:00+ Ek Mesai"].sum())
+    tot_mesai_disi = int(df_out["Mesai Dışı İşlem"].sum())
     tot_pay = round(float(df_out["Toplam Pay (%)"].sum()), 2)
 
     total_row = pd.DataFrame(
@@ -823,7 +826,7 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
                 "İptal Oranı (%)": tot_iptal_orani,
                 "Aktif Gün": max_gun,
                 "Günlük Ort. Aktif": tot_gunluk_ort,
-                "17:00+ Ek Mesai": tot_ek_mesai,
+                "Mesai Dışı İşlem": tot_mesai_disi,
                 "Toplam Pay (%)": tot_pay,
             }
         ]
@@ -914,7 +917,7 @@ def build_ilce_pdf_export(
         "İptal (%)",
         "Aktif Gün",
         "Günlük Ort.",
-        "17:00+ Ek Mesai",
+        "Mesai Dışı",
         "Pay (%)",
     ]
     rows = [headers]
@@ -932,7 +935,7 @@ def build_ilce_pdf_export(
                 f"%{row['İptal Oranı (%)']:.2f}",
                 str(int(row["Aktif Gün"])),
                 f"{row['Günlük Ort. Aktif']:.1f}",
-                f"{int(row['17:00+ Ek Mesai']):,}".replace(",", "."),
+                f"{int(row['Mesai Dışı İşlem']):,}".replace(",", "."),
                 f"%{row['Toplam Pay (%)']:.2f}",
             ]
         )
@@ -947,7 +950,7 @@ def build_ilce_pdf_export(
         21 * mm,  # İptal (%)
         21 * mm,  # Aktif Gün
         23 * mm,  # Günlük Ort.
-        28 * mm,  # 17:00+ Ek Mesai
+        28 * mm,  # Mesai Dışı
         25 * mm,  # Pay (%)
     ]
     tbl = Table(rows, colWidths=col_widths, repeatRows=1)
@@ -1056,11 +1059,13 @@ def build_excel_export(
         shift_export = shift_kurum_summary.rename(
             columns={
                 "Kurum Tipi": "Kurum Türü",
-                "Mesai_Ici": "Mesai İçi (08:00-17:00)",
-                "Ek_Mesai_17_Sonrasi": "17:00 Sonrası (Ek Mesai)",
+                "Mesai_Ici": "Mesai İçi (08:00-12:00 / 13:00-17:00)",
+                "Ogle_Arasi_12_13": "Öğle Arası (12:00-13:00)",
+                "Ek_Mesai_17_Sonrasi": "17:00 Sonrası",
                 "Mesai_Oncesi_08": "08:00 Öncesi",
+                "Mesai_Disi_Toplam": "Toplam Mesai Dışı",
                 "Toplam": "Toplam Seçili İşlem",
-                "Ek_Mesai_Orani_%": "17:00 Sonrası Payı (%)",
+                "Mesai_Disi_Orani_%": "Mesai Dışı Payı (%)",
             }
         )
         shift_export.to_excel(writer, sheet_name="Mesai_Saatlik_Analizi", index=False)
@@ -1452,13 +1457,15 @@ def _create_scorecard_chart(
     hours = list(range(8, 22))
     h_vals = [int(inst_hourly_series.get(h, 0)) for h in hours]
     h_labels = [f"{h:02d}:00" for h in hours]
-    bar_colors = ["#1B365D" if h < 17 else "#D97706" for h in hours]
+    bar_colors = ["#D97706" if (h == 12 or h >= 17) else "#1B365D" for h in hours]
 
     ax2.bar(range(len(hours)), h_vals, color=bar_colors, width=0.68)
+    ax2.axvline(3.5, color="#9FB3C8", linestyle="--", linewidth=0.8)
+    ax2.axvline(4.5, color="#9FB3C8", linestyle="--", linewidth=0.8)
     ax2.axvline(8.5, color="#9FB3C8", linestyle="--", linewidth=0.9)
     ax2.set_title(
-        "Saatlik Çekim Yoğunluğu (Lacivert: 08-17 | Turuncu: 17:00+)",
-        fontsize=8.2,
+        "Saatlik Yoğunluk (Lacivert: Mesai İçi | Turuncu: 12-13 & 17+)",
+        fontsize=7.9,
         fontweight="bold",
         color="#102A43",
         pad=6,
@@ -1554,7 +1561,7 @@ def build_kurum_scorecard_pdf(
         alignment=TA_CENTER,
     )
 
-    # Kurum Metrik Hesaplamaları
+    # Kurum Metrik Hesaplamaları (12:00-13:00 ve 17:00+ mesai dışı dahil)
     inst_all = base_filtered[base_filtered["Kurum"] == selected_kurum].copy()
     inst_active = inst_all[inst_all["Durum"] == "Aktif"]
     inst_cancelled = inst_all[inst_all["Durum"] == "İptal"]
@@ -1566,9 +1573,14 @@ def build_kurum_scorecard_pdf(
     inst_active_days = int(inst_active["Tarih"].nunique())
     inst_daily_avg = (inst_active_cnt / inst_active_days) if inst_active_days > 0 else 0.0
 
-    inst_in_hours = int(((inst_active["Saat"] >= 8) & (inst_active["Saat"] < 17)).sum())
+    inst_in_hours = int(
+        ((inst_active["Saat"] >= 8) & (inst_active["Saat"] < 17) & (inst_active["Saat"] != 12)).sum()
+    )
+    inst_lunch_12_13 = int((inst_active["Saat"] == 12).sum())
     inst_after_17 = int((inst_active["Saat"] >= 17).sum())
-    inst_after_17_rate = (inst_after_17 / inst_active_cnt * 100) if inst_active_cnt > 0 else 0.0
+    inst_before_8 = int((inst_active["Saat"] < 8).sum())
+    inst_off_hours = inst_lunch_12_13 + inst_after_17 + inst_before_8
+    inst_off_hours_rate = (inst_off_hours / inst_active_cnt * 100) if inst_active_cnt > 0 else 0.0
 
     # Kurum Türü ve İl Sıralaması
     kurum_row_match = kurum_summary[kurum_summary["Kurum"] == selected_kurum]
@@ -1626,8 +1638,8 @@ def build_kurum_scorecard_pdf(
             Paragraph("İl Sıralaması", kpi_hdr_style),
             Paragraph("Günlük Ort. İşlem", kpi_hdr_style),
             Paragraph("İptal Sayısı / Oranı", kpi_hdr_style),
-            Paragraph("Mesai İçi (08–17)", kpi_hdr_style),
-            Paragraph("17:00+ Ek Mesai", kpi_hdr_style),
+            Paragraph("Mesai İçi", kpi_hdr_style),
+            Paragraph("Mesai Dışı (12-13 & 17+)", kpi_hdr_style),
         ],
         [
             f"{inst_active_cnt:,}".replace(",", "."),
@@ -1635,7 +1647,7 @@ def build_kurum_scorecard_pdf(
             f"{inst_daily_avg:.1f}  ({inst_active_days} gün)",
             f"{inst_cancel_cnt}  (%{inst_cancel_rate:.2f})",
             f"{inst_in_hours:,}".replace(",", "."),
-            f"{inst_after_17}  (%{inst_after_17_rate:.1f})",
+            f"{inst_off_hours}  (%{inst_off_hours_rate:.1f})",
         ],
     ]
     kpi_tbl = Table(kpi_rows, colWidths=[usable_w / 6.0] * 6)
@@ -1645,7 +1657,7 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), font_bold),
-                ("FONTSIZE", (0, 0), (-1, 0), 6.7),
+                ("FONTSIZE", (0, 0), (-1, 0), 6.5),
                 ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F0F4F8")),
                 ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#102A43")),
                 ("FONTNAME", (0, 1), (-1, 1), font_bold),
@@ -1744,11 +1756,20 @@ def build_kurum_scorecard_pdf(
     elements.append(Spacer(1, 2.5 * mm))
 
     # 5. Kurumsal Değerlendirme ve Geri Bildirim Özeti
-    shift_eval = (
-        f"17:00 sonrası ek mesai / esnek çalışma kapsamında {inst_after_17} aktif çekim (%{inst_after_17_rate:.1f}) yapılmıştır."
-        if inst_after_17 > 0
-        else "Tüm aktif çekimler 08:00–17:00 mesai saatleri içerisinde gerçekleştirilmiştir."
-    )
+    if inst_off_hours > 0:
+        off_parts = []
+        if inst_lunch_12_13 > 0:
+            off_parts.append(f"{inst_lunch_12_13} çekim 12:00–13:00 öğle arası")
+        if inst_after_17 > 0:
+            off_parts.append(f"{inst_after_17} çekim 17:00 sonrası")
+        if inst_before_8 > 0:
+            off_parts.append(f"{inst_before_8} çekim 08:00 öncesi")
+        shift_eval = (
+            f"Mesai dışı çalışma kapsamında toplam {inst_off_hours} aktif çekim "
+            f"(%{inst_off_hours_rate:.1f}; {', '.join(off_parts)}) gerçekleştirilmiştir."
+        )
+    else:
+        shift_eval = "Tüm aktif çekimler 08:00–12:00 ve 13:00–17:00 mesai saatleri içerisinde gerçekleştirilmiştir."
 
     perf_msg, is_above_36 = get_kurum_performance_feedback(inst_daily_avg)
     fb_bg_color = colors.HexColor("#ECFDF5") if is_above_36 else colors.HexColor("#FFFBEB")
@@ -1824,7 +1845,7 @@ def main():
     st.title("Kurum ve Gün Bazlı Mamografi İşlem Raporlama Sistemi")
     st.caption(
         "Çoklu Excel raporlarını birleştirerek kurum ve gün bazlı işlem matrisini, "
-        "mesai dışı (17:00+) çalışma dağılımını, günlük ortalamaları ve kuruma özel performans karnelerini üretir."
+        "mesai dışı (12:00–13:00 ve 17:00+) çalışma dağılımını, günlük ortalamaları ve kuruma özel performans karnelerini üretir."
     )
 
     with st.sidebar:
@@ -1885,7 +1906,7 @@ def main():
     min_date = raw_df["Tarih"].min()
     max_date = raw_df["Tarih"].max()
     kurum_types = sorted(raw_df["Kurum Tipi"].unique().tolist())
-    shift_options = [SHIFT_IN_HOURS, SHIFT_AFTER_17, SHIFT_BEFORE_8]
+    shift_options = [SHIFT_IN_HOURS, SHIFT_LUNCH_12_13, SHIFT_AFTER_17, SHIFT_BEFORE_8]
     all_kurums = sorted(raw_df["Kurum"].unique().tolist())
 
     with st.sidebar:
@@ -1980,7 +2001,7 @@ def main():
         st.warning("Seçilen işlem durumu kapsamında kayıt bulunamadı.")
         return
 
-    # KPI Hesaplamaları
+    # KPI Hesaplamaları (12:00-13:00 ve 17:00+ mesai dışı dahil)
     total_records_in_scope = len(base_filtered)
     active_count = int((base_filtered["Durum"] == "Aktif").sum())
     cancelled_count = int((base_filtered["Durum"] == "İptal").sum())
@@ -1991,8 +2012,11 @@ def main():
     unique_day_count = filtered_df["Tarih"].nunique()
     daily_avg_total = selected_count / unique_day_count if unique_day_count > 0 else 0.0
 
+    lunch_12_13_count = int((filtered_df["Saat"] == 12).sum())
     after_17_count = int((filtered_df["Saat"] >= 17).sum())
-    after_17_rate = (after_17_count / selected_count * 100) if selected_count > 0 else 0.0
+    before_8_count = int((filtered_df["Saat"] < 8).sum())
+    off_hours_count = lunch_12_13_count + after_17_count + before_8_count
+    off_hours_rate = (off_hours_count / selected_count * 100) if selected_count > 0 else 0.0
 
     kpi1, kpi2, kpi3, kpi4, kpi5, kpi6 = st.columns(6)
     kpi1.metric("Seçili İşlem Sayısı", f"{selected_count:,}".replace(",", "."))
@@ -2001,9 +2025,9 @@ def main():
     kpi4.metric("Aktif Kurum / Gün", f"{unique_kurum_count} kurum / {unique_day_count} gün")
     kpi5.metric("Günlük Ort. İşlem", f"{daily_avg_total:,.1f}".replace(",", "."))
     kpi6.metric(
-        "17:00 Sonrası İşlem",
-        f"{after_17_count:,}".replace(",", "."),
-        f"%{after_17_rate:.1f} ek mesai",
+        "Mesai Dışı İşlem",
+        f"{off_hours_count:,}".replace(",", "."),
+        f"%{off_hours_rate:.1f} (12-13: {lunch_12_13_count} | 17+: {after_17_count})",
     )
 
     st.divider()
@@ -2046,8 +2070,13 @@ def main():
     # Hızlı toplulaştırma için yardımcı bayrak sütunları
     base_filtered["_is_aktif"] = (base_filtered["Durum"] == "Aktif").astype(int)
     base_filtered["_is_iptal"] = (base_filtered["Durum"] == "İptal").astype(int)
-    base_filtered["_is_ek_mesai_aktif"] = (
-        (base_filtered["Durum"] == "Aktif") & (base_filtered["Saat"] >= 17)
+    base_filtered["_is_mesai_disi_aktif"] = (
+        (base_filtered["Durum"] == "Aktif")
+        & (
+            (base_filtered["Saat"] < 8)
+            | (base_filtered["Saat"] == 12)
+            | (base_filtered["Saat"] >= 17)
+        )
     ).astype(int)
 
     # Kurum Özeti Tablosu (base_filtered üzerinden aktif + iptal kıyaslamalı)
@@ -2087,7 +2116,7 @@ def main():
             Aktif_Islem=("_is_aktif", "sum"),
             Iptal_Sayisi=("_is_iptal", "sum"),
             Calisilan_Gun=("Tarih", "nunique"),
-            Ek_Mesai_17_Sonrasi=("_is_ek_mesai_aktif", "sum"),
+            Mesai_Disi_Islem=("_is_mesai_disi_aktif", "sum"),
         )
         .sort_values(by=["Aktif_Islem", "Toplam_Kayit"], ascending=[False, False])
     )
@@ -2137,19 +2166,25 @@ def main():
         else 0.0
     )
 
-    # Mesai ve 17:00 Sonrası Ek Mesai Özeti
+    # Mesai İçi ve Mesai Dışı (12:00-13:00, 17:00+, 08:00 Öncesi) Özeti
     shift_kurum_summary = (
         filtered_df.groupby("Kurum Tipi", as_index=False)
         .agg(
-            Mesai_Ici=("Saat", lambda s: ((s >= 8) & (s < 17)).sum()),
+            Mesai_Ici=("Saat", lambda s: ((s >= 8) & (s < 17) & (s != 12)).sum()),
+            Ogle_Arasi_12_13=("Saat", lambda s: (s == 12).sum()),
             Ek_Mesai_17_Sonrasi=("Saat", lambda s: (s >= 17).sum()),
             Mesai_Oncesi_08=("Saat", lambda s: (s < 8).sum()),
             Toplam=("Erişim Numarası", "count"),
         )
         .sort_values(by="Toplam", ascending=False)
     )
-    shift_kurum_summary["Ek_Mesai_Orani_%"] = (
-        shift_kurum_summary["Ek_Mesai_17_Sonrasi"]
+    shift_kurum_summary["Mesai_Disi_Toplam"] = (
+        shift_kurum_summary["Ogle_Arasi_12_13"]
+        + shift_kurum_summary["Ek_Mesai_17_Sonrasi"]
+        + shift_kurum_summary["Mesai_Oncesi_08"]
+    )
+    shift_kurum_summary["Mesai_Disi_Orani_%"] = (
+        shift_kurum_summary["Mesai_Disi_Toplam"]
         / shift_kurum_summary["Toplam"].replace(0, 1)
         * 100
     ).round(2)
@@ -2213,7 +2248,7 @@ def main():
             "Kurum Performans Özeti",
             "İlçe Bazlı Özet",
             "Günlük Trend ve Dağılım",
-            "Mesai ve 17:00+ Ek Mesai",
+            "Mesai İçi ve Mesai Dışı Analizi",
             "Kurum Türü Karşılaştırması",
             "Tebrik Mesajı Oluşturucu",
             "Kurum Performans Karnesi (PDF)",
@@ -2439,9 +2474,9 @@ def main():
             st.plotly_chart(fig_dow, use_container_width=True)
 
     with tab4:
-        st.subheader("Mesai İçi (08:00–17:00) ve 17:00 Sonrası Ek Mesai Analizi")
+        st.subheader("Mesai İçi (08:00–12:00 / 13:00–17:00) ve Mesai Dışı (12:00–13:00 & 17:00+) Analizi")
         st.caption(
-            "Kayıt saati 17:00 ve sonrası olan işlemler esnek çalışma / ek mesai kapsamında ayrı değerlendirilir."
+            "Kayıt saati 12:00–13:00 (öğle arası) ve 17:00 sonrası (ve 08:00 öncesi) olan işlemler mesai dışı çekim kapsamında ayrı değerlendirilir."
         )
 
         hourly_df = (
@@ -2457,7 +2492,7 @@ def main():
             y="Islem_Sayisi",
             color="Mesai Dilimi",
             text="Islem_Sayisi",
-            title="Saatlik İşlem Yoğunluğu ve 17:00 Sonrası Ek Mesai Dağılımı",
+            title="Saatlik İşlem Yoğunluğu ve Mesai Dışı (12:00–13:00 & 17:00+) Dağılımı",
             labels={
                 "Saat_Str": "Saat Dilimi",
                 "Islem_Sayisi": "İşlem Sayısı",
@@ -2465,6 +2500,7 @@ def main():
             },
             color_discrete_map={
                 SHIFT_IN_HOURS: "#1B365D",
+                SHIFT_LUNCH_12_13: "#EA580C",
                 SHIFT_AFTER_17: "#D97706",
                 SHIFT_BEFORE_8: "#64748B",
             },
@@ -2476,49 +2512,70 @@ def main():
         )
         st.plotly_chart(fig_hour, use_container_width=True)
 
-        col_s1, col_s2 = st.columns([1.1, 1.3])
+        col_s1, col_s2 = st.columns([1.15, 1.35])
         with col_s1:
-            st.markdown("**Kurum Türüne Göre Mesai / Ek Mesai Özeti**")
+            st.markdown("**Kurum Türüne Göre Mesai İçi / Mesai Dışı Özeti**")
             shift_type_disp = shift_kurum_summary.rename(
                 columns={
                     "Kurum Tipi": "Kurum Türü",
-                    "Mesai_Ici": "Mesai İçi (08-17)",
-                    "Ek_Mesai_17_Sonrasi": "17:00 Sonrası",
+                    "Mesai_Ici": "Mesai İçi",
+                    "Ogle_Arasi_12_13": "12:00–13:00",
+                    "Ek_Mesai_17_Sonrasi": "17:00+",
                     "Mesai_Oncesi_08": "08:00 Öncesi",
+                    "Mesai_Disi_Toplam": "Toplam Mesai Dışı",
                     "Toplam": "Toplam",
-                    "Ek_Mesai_Orani_%": "17:00+ Payı (%)",
+                    "Mesai_Disi_Orani_%": "Mesai Dışı Payı (%)",
                 }
             )
             st.dataframe(shift_type_disp, use_container_width=True, hide_index=True, height=360)
 
         with col_s2:
-            st.markdown("**17:00 Sonrası Ek Mesai Çekimi Yapan Kurumlar**")
+            st.markdown("**Mesai Dışı (12:00–13:00 ve 17:00+) Çekim Yapan Kurumlar**")
             kurum_shift_detail = (
                 filtered_df.groupby(["Kurum", "Kurum Tipi"], as_index=False)
                 .agg(
-                    Mesai_Ici=("Saat", lambda s: ((s >= 8) & (s < 17)).sum()),
+                    Mesai_Ici=("Saat", lambda s: ((s >= 8) & (s < 17) & (s != 12)).sum()),
+                    Ogle_Arasi_12_13=("Saat", lambda s: (s == 12).sum()),
                     Ek_Mesai_17_Sonrasi=("Saat", lambda s: (s >= 17).sum()),
+                    Mesai_Oncesi_08=("Saat", lambda s: (s < 8).sum()),
                     Toplam=("Erişim Numarası", "count"),
                 )
             )
-            kurum_shift_detail["17:00+ Payı (%)"] = (
-                kurum_shift_detail["Ek_Mesai_17_Sonrasi"]
+            kurum_shift_detail["Toplam Mesai Dışı"] = (
+                kurum_shift_detail["Ogle_Arasi_12_13"]
+                + kurum_shift_detail["Ek_Mesai_17_Sonrasi"]
+                + kurum_shift_detail["Mesai_Oncesi_08"]
+            )
+            kurum_shift_detail["Mesai Dışı Payı (%)"] = (
+                kurum_shift_detail["Toplam Mesai Dışı"]
                 / kurum_shift_detail["Toplam"].replace(0, 1)
                 * 100
             ).round(1)
             kurum_shift_detail = kurum_shift_detail[
-                kurum_shift_detail["Ek_Mesai_17_Sonrasi"] > 0
-            ].sort_values(by=["Ek_Mesai_17_Sonrasi", "Toplam"], ascending=[False, False])
+                kurum_shift_detail["Toplam Mesai Dışı"] > 0
+            ].sort_values(by=["Toplam Mesai Dışı", "Toplam"], ascending=[False, False])
 
             if kurum_shift_detail.empty:
-                st.info("Seçilen kriterlerde 17:00 sonrası kayıt bulunmamaktadır.")
+                st.info("Seçilen kriterlerde mesai dışı (12:00–13:00 veya 17:00+) kayıt bulunmamaktadır.")
             else:
                 st.dataframe(
-                    kurum_shift_detail.rename(
+                    kurum_shift_detail[
+                        [
+                            "Kurum",
+                            "Kurum Tipi",
+                            "Mesai_Ici",
+                            "Ogle_Arasi_12_13",
+                            "Ek_Mesai_17_Sonrasi",
+                            "Toplam Mesai Dışı",
+                            "Toplam",
+                            "Mesai Dışı Payı (%)",
+                        ]
+                    ].rename(
                         columns={
                             "Kurum Tipi": "Kurum Türü",
-                            "Mesai_Ici": "Mesai İçi (08-17)",
-                            "Ek_Mesai_17_Sonrasi": "17:00 Sonrası",
+                            "Mesai_Ici": "Mesai İçi",
+                            "Ogle_Arasi_12_13": "12:00–13:00",
+                            "Ek_Mesai_17_Sonrasi": "17:00+",
                         }
                     ),
                     use_container_width=True,
@@ -2632,7 +2689,7 @@ def main():
     with tab7:
         st.subheader("Kuruma Özel Tek Sayfalık Performans Karnesi (PDF)")
         st.caption(
-            "Seçilen kurumun günlük çekim seyrini, aktif/iptal oranını, mesai dışı (17:00+) çalışma profilini "
+            "Seçilen kurumun günlük çekim seyrini, aktif/iptal oranını, mesai dışı (12:00–13:00 ve 17:00+) çalışma profilini "
             "ve il genelindeki sıralamasını tek sayfalık A4 kurumsal geri bildirim karnesi olarak üretir."
         )
 
@@ -2706,7 +2763,10 @@ def main():
         sc_cancel = sc_all[sc_all["Durum"] == "İptal"]
         sc_days = int(sc_active["Tarih"].nunique())
         sc_avg = (len(sc_active) / sc_days) if sc_days > 0 else 0.0
+        sc_lunch12 = int((sc_active["Saat"] == 12).sum())
         sc_after17 = int((sc_active["Saat"] >= 17).sum())
+        sc_before8 = int((sc_active["Saat"] < 8).sum())
+        sc_off_hours = sc_lunch12 + sc_after17 + sc_before8
         sc_rank = available_scorecard_kurums.index(selected_scorecard_kurum) + 1
 
         p1, p2, p3, p4, p5 = st.columns(5)
@@ -2718,7 +2778,11 @@ def main():
             f"{len(sc_cancel)}",
             f"%{(len(sc_cancel) / max(len(sc_all), 1) * 100):.2f}",
         )
-        p5.metric("17:00+ Ek Mesai", f"{sc_after17} çekim")
+        p5.metric(
+            "Mesai Dışı Çekim",
+            f"{sc_off_hours} çekim",
+            f"12-13: {sc_lunch12} | 17+: {sc_after17}",
+        )
 
         sc_perf_msg, sc_is_above_36 = get_kurum_performance_feedback(sc_avg)
         if sc_is_above_36:
