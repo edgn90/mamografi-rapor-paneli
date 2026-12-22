@@ -787,7 +787,7 @@ def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) ->
         ws.column_dimensions[col_letter].width = min(max(max_len + 3, 11), 54)
 
 
-def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | None = None) -> pd.DataFrame:
+def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_weekday_days: int | None = None) -> pd.DataFrame:
     df_out = ilce_summary.rename(
         columns={
             "Kurum_Sayisi": "Kurum Sayısı",
@@ -795,7 +795,7 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
             "Aktif_Islem": "Aktif İşlem",
             "Iptal_Sayisi": "İptal Sayısı",
             "Iptal_Orani_%": "İptal Oranı (%)",
-            "Calisilan_Gun": "Aktif Gün",
+            "Calisilan_Gun": "Hafta İçi İş Günü",
             "Gunluk_Aktif_Ort": "Günlük Ort. Aktif",
             "Mesai_Disi_Islem": "Mesai Dışı İşlem",
             "Pay_%": "Toplam Pay (%)",
@@ -807,11 +807,11 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
     tot_aktif = int(df_out["Aktif İşlem"].sum())
     tot_iptal = int(df_out["İptal Sayısı"].sum())
     tot_iptal_orani = round((tot_iptal / tot_kayit * 100), 2) if tot_kayit > 0 else 0.0
-    if total_unique_days is not None:
-        max_gun = int(total_unique_days)
+    if total_weekday_days is not None:
+        max_gun = int(total_weekday_days)
     else:
-        max_gun = int(df_out["Aktif Gün"].max()) if not df_out.empty else 0
-    tot_gunluk_ort = round((tot_aktif / max_gun), 1) if max_gun > 0 else 0.0
+        max_gun = int(df_out["Hafta İçi İş Günü"].max()) if not df_out.empty else 0
+    tot_gunluk_ort = round((tot_aktif / max(max_gun, 1)), 1) if tot_aktif > 0 else 0.0
     tot_mesai_disi = int(df_out["Mesai Dışı İşlem"].sum())
     tot_pay = round(float(df_out["Toplam Pay (%)"].sum()), 2)
 
@@ -824,7 +824,7 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
                 "Aktif İşlem": tot_aktif,
                 "İptal Sayısı": tot_iptal,
                 "İptal Oranı (%)": tot_iptal_orani,
-                "Aktif Gün": max_gun,
+                "Hafta İçi İş Günü": max_gun,
                 "Günlük Ort. Aktif": tot_gunluk_ort,
                 "Mesai Dışı İşlem": tot_mesai_disi,
                 "Toplam Pay (%)": tot_pay,
@@ -835,9 +835,9 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_unique_days: int | 
 
 
 @st.cache_data(show_spinner=False)
-def build_ilce_excel_export(ilce_summary: pd.DataFrame, total_unique_days: int) -> bytes:
+def build_ilce_excel_export(ilce_summary: pd.DataFrame, total_weekday_days: int) -> bytes:
     output = io.BytesIO()
-    export_df = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days)
+    export_df = prepare_ilce_export_df(ilce_summary, total_weekday_days=total_weekday_days)
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         export_df.to_excel(writer, sheet_name="Ilce_Bazli_Ozet", index=False)
         style_worksheet(writer.sheets["Ilce_Bazli_Ozet"], freeze_cell="B2", bold_last_row=True)
@@ -847,7 +847,7 @@ def build_ilce_excel_export(ilce_summary: pd.DataFrame, total_unique_days: int) 
 @st.cache_data(show_spinner=False)
 def build_ilce_pdf_export(
     ilce_summary: pd.DataFrame,
-    total_unique_days: int,
+    total_weekday_days: int,
     meta_info: dict,
     logo_bytes: bytes | None = None,
 ) -> bytes:
@@ -906,7 +906,7 @@ def build_ilce_pdf_export(
         ]
     )
 
-    export_df = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days)
+    export_df = prepare_ilce_export_df(ilce_summary, total_weekday_days=total_weekday_days)
     headers = [
         "Sıra",
         "İlçe",
@@ -915,7 +915,7 @@ def build_ilce_pdf_export(
         "İptal Sayısı",
         "Toplam Kayıt",
         "İptal (%)",
-        "Aktif Gün",
+        "İş Günü",
         "Günlük Ort.",
         "Mesai Dışı",
         "Pay (%)",
@@ -933,7 +933,7 @@ def build_ilce_pdf_export(
                 f"{int(row['İptal Sayısı']):,}".replace(",", "."),
                 f"{int(row['Toplam Kayıt']):,}".replace(",", "."),
                 f"%{row['İptal Oranı (%)']:.2f}",
-                str(int(row["Aktif Gün"])),
+                str(int(row["Hafta İçi İş Günü"])),
                 f"{row['Günlük Ort. Aktif']:.1f}",
                 f"{int(row['Mesai Dışı İşlem']):,}".replace(",", "."),
                 f"%{row['Toplam Pay (%)']:.2f}",
@@ -948,7 +948,7 @@ def build_ilce_pdf_export(
         23 * mm,  # İptal Sayısı
         26 * mm,  # Toplam Kayıt
         21 * mm,  # İptal (%)
-        21 * mm,  # Aktif Gün
+        21 * mm,  # İş Günü
         23 * mm,  # Günlük Ort.
         28 * mm,  # Mesai Dışı
         25 * mm,  # Pay (%)
@@ -1002,7 +1002,7 @@ def build_excel_export(
     pivot_df: pd.DataFrame,
     kurum_summary: pd.DataFrame,
     ilce_summary: pd.DataFrame,
-    total_unique_days: int,
+    total_weekday_days: int,
     daily_summary: pd.DataFrame,
     type_summary: pd.DataFrame,
     shift_kurum_summary: pd.DataFrame,
@@ -1019,7 +1019,7 @@ def build_excel_export(
                 "Aktif_Islem": "Aktif İşlem",
                 "Iptal_Sayisi": "İptal Sayısı",
                 "Iptal_Orani_%": "İptal Oranı (%)",
-                "Calisilan_Gun": "Aktif Gün",
+                "Calisilan_Gun": "Hafta İçi İş Günü",
                 "Gunluk_Aktif_Ort": "Günlük Ort. Aktif",
                 "Ort_Hasta_Yasi": "Ort. Yaş",
                 "Pay_%": "Toplam Pay (%)",
@@ -1027,7 +1027,7 @@ def build_excel_export(
         )
         kurum_export.to_excel(writer, sheet_name="Kurum_Ozeti", index=False)
 
-        ilce_export = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days)
+        ilce_export = prepare_ilce_export_df(ilce_summary, total_weekday_days=total_weekday_days)
         ilce_export.to_excel(writer, sheet_name="Ilce_Ozeti", index=False)
 
         daily_export = daily_summary[
@@ -1179,7 +1179,7 @@ def build_pdf_export(
             "Aktif İşlem",
             "İptal Edilen Kayıt",
             "İptal Oranı",
-            "Aktif Kurum / Gün",
+            "Aktif Kurum / İş Günü",
             "Günlük Ort. İşlem",
         ],
         [
@@ -1224,7 +1224,7 @@ def build_pdf_export(
         "İptal",
         "Toplam",
         "İptal (%)",
-        "Aktif Gün",
+        "İş Günü",
         "Günlük Ort.",
         "Pay (%)",
     ]
@@ -1441,7 +1441,7 @@ def _create_scorecard_chart(
             color="#2B6CB0",
             linestyle="--",
             linewidth=1.1,
-            label=f"Kurum Ort. ({inst_daily_avg:.1f})",
+            label=f"İş Günü Ort. ({inst_daily_avg:.1f})",
         )
     ax1.set_title("Günlük Aktif İşlem Seyri", fontsize=8.5, fontweight="bold", color="#102A43", pad=6)
     ax1.set_ylabel("İşlem Sayısı", fontsize=7.5, color="#334E68")
@@ -1561,7 +1561,9 @@ def build_kurum_scorecard_pdf(
         alignment=TA_CENTER,
     )
 
-    # Kurum Metrik Hesaplamaları (12:00-13:00 ve 17:00+ mesai dışı dahil)
+    # Kurum Metrik Hesaplamaları:
+    # Toplam sayıya hafta sonu ve mesai dışı çekimler dahil edilir;
+    # Günlük ortalama yalnızca hafta içi çalışma günü (iş günü) sayısına bölünür.
     inst_all = base_filtered[base_filtered["Kurum"] == selected_kurum].copy()
     inst_active = inst_all[inst_all["Durum"] == "Aktif"]
     inst_cancelled = inst_all[inst_all["Durum"] == "İptal"]
@@ -1570,8 +1572,11 @@ def build_kurum_scorecard_pdf(
     inst_active_cnt = len(inst_active)
     inst_cancel_cnt = len(inst_cancelled)
     inst_cancel_rate = (inst_cancel_cnt / inst_total_cnt * 100) if inst_total_cnt > 0 else 0.0
-    inst_active_days = int(inst_active["Tarih"].nunique())
-    inst_daily_avg = (inst_active_cnt / inst_active_days) if inst_active_days > 0 else 0.0
+
+    inst_weekday_days = int(inst_active.loc[~inst_active["Hafta Sonu"], "Tarih"].nunique())
+    inst_weekend_days = int(inst_active.loc[inst_active["Hafta Sonu"], "Tarih"].nunique())
+    inst_denom_days = inst_weekday_days if inst_weekday_days > 0 else max(int(inst_active["Tarih"].nunique()), 1)
+    inst_daily_avg = (inst_active_cnt / inst_denom_days) if inst_active_cnt > 0 else 0.0
 
     inst_in_hours = int(
         ((inst_active["Saat"] >= 8) & (inst_active["Saat"] < 17) & (inst_active["Saat"] != 12)).sum()
@@ -1644,7 +1649,7 @@ def build_kurum_scorecard_pdf(
         [
             f"{inst_active_cnt:,}".replace(",", "."),
             f"{inst_rank}.",
-            f"{inst_daily_avg:.1f}  ({inst_active_days} gün)",
+            f"{inst_daily_avg:.1f}  ({inst_weekday_days} iş günü)",
             f"{inst_cancel_cnt}  (%{inst_cancel_rate:.2f})",
             f"{inst_in_hours:,}".replace(",", "."),
             f"{inst_off_hours}  (%{inst_off_hours_rate:.1f})",
@@ -1661,7 +1666,7 @@ def build_kurum_scorecard_pdf(
                 ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F0F4F8")),
                 ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#102A43")),
                 ("FONTNAME", (0, 1), (-1, 1), font_bold),
-                ("FONTSIZE", (0, 1), (-1, 1), 8.0),
+                ("FONTSIZE", (0, 1), (-1, 1), 7.8),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#BCCCDC")),
@@ -1771,14 +1776,21 @@ def build_kurum_scorecard_pdf(
     else:
         shift_eval = "Tüm aktif çekimler 08:00–12:00 ve 13:00–17:00 mesai saatleri içerisinde gerçekleştirilmiştir."
 
+    weekend_note = (
+        f" Hafta sonu çalışılan {inst_weekend_days} günün çekimleri toplama dahil edilmiş, "
+        f"günlük ortalama yalnızca hafta içi {inst_weekday_days} iş günü üzerinden hesaplanmıştır."
+        if inst_weekend_days > 0
+        else ""
+    )
+
     perf_msg, is_above_36 = get_kurum_performance_feedback(inst_daily_avg)
     fb_bg_color = colors.HexColor("#ECFDF5") if is_above_36 else colors.HexColor("#FFFBEB")
     fb_border_color = colors.HexColor("#10B981") if is_above_36 else colors.HexColor("#F59E0B")
 
     feedback_text = (
         f"<b>Kurumsal Değerlendirme Notu:</b> İncelenen dönemde kurumunuz toplam <b>{inst_active_cnt:,}</b> ".replace(",", ".")
-        + f"aktif mamografi işlemi (günlük ortalama <b>{inst_daily_avg:.1f}</b> işlem) ile il genelinde "
-        + f"<b>{inst_rank}. sırada</b> yer almıştır. "
+        + f"aktif mamografi işlemi ({inst_weekday_days} hafta içi iş günü üzerinden günlük ortalama <b>{inst_daily_avg:.1f}</b> işlem) ile il genelinde "
+        + f"<b>{inst_rank}. sırada</b> yer almıştır.{weekend_note} "
         + f"Dönem içi kayıt iptal oranı <b>%{inst_cancel_rate:.2f}</b> ({inst_cancel_cnt} kayıt) olarak gerçekleşmiştir. "
         + f"{shift_eval}<br/><b>Performans Geri Bildirimi:</b> {perf_msg}"
     )
@@ -1845,7 +1857,8 @@ def main():
     st.title("Kurum ve Gün Bazlı Mamografi İşlem Raporlama Sistemi")
     st.caption(
         "Çoklu Excel raporlarını birleştirerek kurum ve gün bazlı işlem matrisini, "
-        "mesai dışı (12:00–13:00 ve 17:00+) çalışma dağılımını, günlük ortalamaları ve kuruma özel performans karnelerini üretir."
+        "mesai dışı (12:00–13:00 ve 17:00+) çalışma dağılımını, hafta içi iş günü bazlı günlük ortalamaları "
+        "ve kuruma özel performans karnelerini üretir."
     )
 
     with st.sidebar:
@@ -2001,7 +2014,9 @@ def main():
         st.warning("Seçilen işlem durumu kapsamında kayıt bulunamadı.")
         return
 
-    # KPI Hesaplamaları (12:00-13:00 ve 17:00+ mesai dışı dahil)
+    # KPI Hesaplamaları:
+    # Toplam işlem sayısına hafta sonu ve mesai dışı çekimler dahildir;
+    # Günlük ortalama yalnızca hafta içi iş günü sayısına bölünür.
     total_records_in_scope = len(base_filtered)
     active_count = int((base_filtered["Durum"] == "Aktif").sum())
     cancelled_count = int((base_filtered["Durum"] == "İptal").sum())
@@ -2010,7 +2025,9 @@ def main():
     selected_count = len(filtered_df)
     unique_kurum_count = filtered_df["Kurum"].nunique()
     unique_day_count = filtered_df["Tarih"].nunique()
-    daily_avg_total = selected_count / unique_day_count if unique_day_count > 0 else 0.0
+    weekday_day_count = int(filtered_df.loc[~filtered_df["Hafta Sonu"], "Tarih"].nunique())
+    denom_days = weekday_day_count if weekday_day_count > 0 else unique_day_count
+    daily_avg_total = selected_count / denom_days if denom_days > 0 else 0.0
 
     lunch_12_13_count = int((filtered_df["Saat"] == 12).sum())
     after_17_count = int((filtered_df["Saat"] >= 17).sum())
@@ -2022,8 +2039,12 @@ def main():
     kpi1.metric("Seçili İşlem Sayısı", f"{selected_count:,}".replace(",", "."))
     kpi2.metric("Aktif İşlem (Net)", f"{active_count:,}".replace(",", "."))
     kpi3.metric("İptal Edilen Kayıt", f"{cancelled_count:,}".replace(",", "."), f"%{cancel_rate:.2f} iptal")
-    kpi4.metric("Aktif Kurum / Gün", f"{unique_kurum_count} kurum / {unique_day_count} gün")
-    kpi5.metric("Günlük Ort. İşlem", f"{daily_avg_total:,.1f}".replace(",", "."))
+    kpi4.metric("Aktif Kurum / İş Günü", f"{unique_kurum_count} kurum / {weekday_day_count} iş günü")
+    kpi5.metric(
+        "Günlük Ort. İşlem",
+        f"{daily_avg_total:,.1f}".replace(",", "."),
+        f"{weekday_day_count} hafta içi iş günü",
+    )
     kpi6.metric(
         "Mesai Dışı İşlem",
         f"{off_hours_count:,}".replace(",", "."),
@@ -2037,6 +2058,10 @@ def main():
     sorted_dates = [
         d.strftime("%d.%m.%Y") for d in sorted(filtered_df["Tarih"].unique())
     ]
+    weekday_sorted_dates = [
+        d.strftime("%d.%m.%Y")
+        for d in sorted(filtered_df.loc[~filtered_df["Hafta Sonu"], "Tarih"].unique())
+    ]
 
     pivot_df = pd.pivot_table(
         filtered_df,
@@ -2048,8 +2073,15 @@ def main():
     )
     pivot_df = pivot_df.reindex(columns=sorted_dates, fill_value=0)
     pivot_df["TOPLAM"] = pivot_df.sum(axis=1)
-    active_days_per_kurum = (pivot_df[sorted_dates] > 0).sum(axis=1).replace(0, 1)
-    pivot_df["GÜNLÜK ORT."] = (pivot_df["TOPLAM"] / active_days_per_kurum).round(1)
+
+    if weekday_sorted_dates:
+        weekday_days_per_kurum = (pivot_df[weekday_sorted_dates] > 0).sum(axis=1).replace(0, 1)
+        pivot_df["GÜNLÜK ORT."] = (pivot_df["TOPLAM"] / weekday_days_per_kurum).round(1)
+        total_denom_days = len(weekday_sorted_dates)
+    else:
+        fallback_days_per_kurum = (pivot_df[sorted_dates] > 0).sum(axis=1).replace(0, 1)
+        pivot_df["GÜNLÜK ORT."] = (pivot_df["TOPLAM"] / fallback_days_per_kurum).round(1)
+        total_denom_days = max(len(sorted_dates), 1)
 
     if sort_mode == "Toplam İşlem (Azalan)":
         pivot_df = pivot_df.sort_values(by=["TOPLAM", "Kurum"], ascending=[False, True])
@@ -2063,7 +2095,7 @@ def main():
         index=["GENEL TOPLAM"],
     )
     total_row["GÜNLÜK ORT."] = round(
-        total_row["TOPLAM"].iloc[0] / max(len(sorted_dates), 1), 1
+        total_row["TOPLAM"].iloc[0] / max(total_denom_days, 1), 1
     )
     pivot_with_total = pd.concat([pivot_df, total_row])
 
@@ -2079,18 +2111,32 @@ def main():
         )
     ).astype(int)
 
-    # Kurum Özeti Tablosu (base_filtered üzerinden aktif + iptal kıyaslamalı)
+    # Kurum ve İlçe bazlı hafta içi çalışma günü (iş günü) sayıları
+    kurum_weekday_map = (
+        base_filtered.loc[~base_filtered["Hafta Sonu"]]
+        .groupby("Kurum")["Tarih"]
+        .nunique()
+        .to_dict()
+    )
+    ilce_weekday_map = (
+        base_filtered.loc[~base_filtered["Hafta Sonu"]]
+        .groupby("İlçe")["Tarih"]
+        .nunique()
+        .to_dict()
+    )
+
+    # Kurum Özeti Tablosu (Toplama hafta sonu/mesai dışı dahil; günlük ortalama hafta içi iş gününe bölünür)
     kurum_summary = (
         base_filtered.groupby(["Kurum", "Kurum Tipi", "İlçe"], as_index=False)
         .agg(
             Toplam_Kayit=("Erişim Numarası", "count"),
             Aktif_Islem=("_is_aktif", "sum"),
             Iptal_Sayisi=("_is_iptal", "sum"),
-            Calisilan_Gun=("Tarih", "nunique"),
             Ort_Hasta_Yasi=("Hasta Yaşı", "mean"),
         )
         .sort_values(by="Aktif_Islem", ascending=False)
     )
+    kurum_summary["Calisilan_Gun"] = kurum_summary["Kurum"].map(kurum_weekday_map).fillna(0).astype(int)
     kurum_summary["Iptal_Orani_%"] = (
         kurum_summary["Iptal_Sayisi"] / kurum_summary["Toplam_Kayit"].replace(0, 1) * 100
     ).round(2)
@@ -2115,11 +2161,11 @@ def main():
             Toplam_Kayit=("Erişim Numarası", "count"),
             Aktif_Islem=("_is_aktif", "sum"),
             Iptal_Sayisi=("_is_iptal", "sum"),
-            Calisilan_Gun=("Tarih", "nunique"),
             Mesai_Disi_Islem=("_is_mesai_disi_aktif", "sum"),
         )
         .sort_values(by=["Aktif_Islem", "Toplam_Kayit"], ascending=[False, False])
     )
+    ilce_summary["Calisilan_Gun"] = ilce_summary["İlçe"].map(ilce_weekday_map).fillna(0).astype(int)
     ilce_summary["Iptal_Orani_%"] = (
         ilce_summary["Iptal_Sayisi"] / ilce_summary["Toplam_Kayit"].replace(0, 1) * 100
     ).round(2)
@@ -2131,7 +2177,9 @@ def main():
         if total_active_all > 0
         else 0.0
     )
-    total_unique_days_in_scope = int(base_filtered["Tarih"].nunique())
+    total_weekday_days_in_scope = int(base_filtered.loc[~base_filtered["Hafta Sonu"], "Tarih"].nunique())
+    if total_weekday_days_in_scope == 0:
+        total_weekday_days_in_scope = int(base_filtered["Tarih"].nunique())
 
     # Gün Bazlı Özet Tablosu
     daily_summary = (
@@ -2197,7 +2245,7 @@ def main():
         pivot_with_total,
         kurum_summary,
         ilce_summary,
-        total_unique_days_in_scope,
+        total_weekday_days_in_scope,
         daily_summary,
         type_summary,
         shift_kurum_summary,
@@ -2211,7 +2259,7 @@ def main():
         "active_count": f"{active_count:,}".replace(",", "."),
         "cancelled_count": f"{cancelled_count:,}".replace(",", "."),
         "cancel_rate": f"%{cancel_rate:.2f}",
-        "kurum_day": f"{unique_kurum_count} kurum / {unique_day_count} gün",
+        "kurum_day": f"{unique_kurum_count} kurum / {weekday_day_count} iş günü",
         "daily_avg": f"{daily_avg_total:,.1f}".replace(",", "."),
     }
     pdf_bytes = build_pdf_export(
@@ -2258,7 +2306,8 @@ def main():
     with tab1:
         st.subheader("Kurum ve Gün Bazlı İşlem Sayıları Matrisi")
         st.caption(
-            f"Tarih Aralığı: {date_range_str} | Kapsam: {status_choice}"
+            f"Tarih Aralığı: {date_range_str} | Kapsam: {status_choice} | "
+            f"Günlük Ortalama Hesabı: Toplam çekim / Hafta içi iş günü sayısı"
         )
 
         display_pivot = pivot_with_total.copy()
@@ -2321,14 +2370,31 @@ def main():
 
     with tab2:
         st.subheader("Kurum Bazlı İşlem, İptal Oranı ve Günlük Ortalama Özeti")
-        kurum_display = kurum_summary.rename(
+        st.caption(
+            "Hafta sonu ve mesai dışı çekimler toplam işlem sayısına dahildir; günlük ortalama hafta içi iş günü sayısına bölünerek hesaplanır."
+        )
+        kurum_display = kurum_summary[
+            [
+                "Kurum",
+                "Kurum Tipi",
+                "İlçe",
+                "Toplam_Kayit",
+                "Aktif_Islem",
+                "Iptal_Sayisi",
+                "Iptal_Orani_%",
+                "Calisilan_Gun",
+                "Gunluk_Aktif_Ort",
+                "Ort_Hasta_Yasi",
+                "Pay_%",
+            ]
+        ].rename(
             columns={
                 "Kurum Tipi": "Kurum Türü",
                 "Toplam_Kayit": "Toplam Kayıt",
                 "Aktif_Islem": "Aktif İşlem",
                 "Iptal_Sayisi": "İptal Sayısı",
                 "Iptal_Orani_%": "İptal Oranı (%)",
-                "Calisilan_Gun": "Aktif Gün",
+                "Calisilan_Gun": "Hafta İçi İş Günü",
                 "Gunluk_Aktif_Ort": "Günlük Ort. Aktif",
                 "Ort_Hasta_Yasi": "Ort. Yaş",
                 "Pay_%": "Toplam Pay (%)",
@@ -2355,12 +2421,13 @@ def main():
     with tab_ilce:
         st.subheader("İlçe Bazlı Mamografi İşlem Özeti")
         st.caption(
-            f"Tarih Aralığı: {date_range_str} | Toplam {len(ilce_summary)} ilçe / bölge listelenmektedir."
+            f"Tarih Aralığı: {date_range_str} | Toplam {len(ilce_summary)} ilçe / bölge listelenmektedir. "
+            f"(Günlük ortalama hafta içi iş günü sayısına bölünmüştür)"
         )
 
-        ilce_excel_bytes = build_ilce_excel_export(ilce_summary, total_unique_days_in_scope)
+        ilce_excel_bytes = build_ilce_excel_export(ilce_summary, total_weekday_days_in_scope)
         ilce_pdf_bytes = build_ilce_pdf_export(
-            ilce_summary, total_unique_days_in_scope, pdf_meta, logo_bytes=active_pdf_logo_bytes
+            ilce_summary, total_weekday_days_in_scope, pdf_meta, logo_bytes=active_pdf_logo_bytes
         )
 
         ilce_dl1, ilce_dl2 = st.columns(2)
@@ -2382,7 +2449,7 @@ def main():
                 use_container_width=True,
             )
 
-        ilce_display = prepare_ilce_export_df(ilce_summary, total_unique_days=total_unique_days_in_scope)
+        ilce_display = prepare_ilce_export_df(ilce_summary, total_weekday_days=total_weekday_days_in_scope)
         st.dataframe(ilce_display, use_container_width=True, height=540, hide_index=True)
 
         ilce_chart_df = ilce_summary.sort_values(by="Aktif_Islem", ascending=True)
@@ -2624,13 +2691,13 @@ def main():
             threshold_mode = st.selectbox(
                 "Eşik Hesaplama Yöntemi",
                 options=[
-                    "Günlük Ortalama Hedef × Gün Sayısı",
+                    "Günlük Ortalama Hedef × İş Günü Sayısı",
                     "Doğrudan Dönem Toplam İşlem Sayısı",
                 ],
                 index=0,
             )
         with col_c2:
-            if threshold_mode == "Günlük Ortalama Hedef × Gün Sayısı":
+            if threshold_mode == "Günlük Ortalama Hedef × İş Günü Sayısı":
                 daily_target = st.number_input(
                     "Günlük Hedef Çekim Sayısı",
                     min_value=1,
@@ -2638,7 +2705,7 @@ def main():
                     value=36,
                     step=1,
                 )
-                active_day_span = max(len(sorted_dates), 1)
+                active_day_span = max(len(weekday_sorted_dates) if weekday_sorted_dates else len(sorted_dates), 1)
                 computed_threshold = int(daily_target * active_day_span)
             else:
                 computed_threshold = st.number_input(
@@ -2656,7 +2723,7 @@ def main():
             st.metric(
                 "Uygulanan Dönem Eşiği",
                 f"{computed_threshold:,} çekim".replace(",", "."),
-                f"{len(sorted_dates)} aktif gün baz alındı",
+                f"{len(weekday_sorted_dates) if weekday_sorted_dates else len(sorted_dates)} hafta içi iş günü baz alındı",
             )
 
         congrats_text, congrats_df = build_congrats_message(
@@ -2690,7 +2757,8 @@ def main():
         st.subheader("Kuruma Özel Tek Sayfalık Performans Karnesi (PDF)")
         st.caption(
             "Seçilen kurumun günlük çekim seyrini, aktif/iptal oranını, mesai dışı (12:00–13:00 ve 17:00+) çalışma profilini "
-            "ve il genelindeki sıralamasını tek sayfalık A4 kurumsal geri bildirim karnesi olarak üretir."
+            "ve il genelindeki sıralamasını tek sayfalık A4 kurumsal geri bildirim karnesi olarak üretir. "
+            "(Hafta sonu ve mesai dışı çekimler toplama dahil edilir; günlük ortalama hafta içi iş günü sayısına bölünür.)"
         )
 
         available_scorecard_kurums = kurum_summary["Kurum"].tolist()
@@ -2761,8 +2829,9 @@ def main():
         sc_all = base_filtered[base_filtered["Kurum"] == selected_scorecard_kurum]
         sc_active = sc_all[sc_all["Durum"] == "Aktif"]
         sc_cancel = sc_all[sc_all["Durum"] == "İptal"]
-        sc_days = int(sc_active["Tarih"].nunique())
-        sc_avg = (len(sc_active) / sc_days) if sc_days > 0 else 0.0
+        sc_weekday_days = int(sc_active.loc[~sc_active["Hafta Sonu"], "Tarih"].nunique())
+        sc_denom_days = sc_weekday_days if sc_weekday_days > 0 else max(int(sc_active["Tarih"].nunique()), 1)
+        sc_avg = (len(sc_active) / sc_denom_days) if len(sc_active) > 0 else 0.0
         sc_lunch12 = int((sc_active["Saat"] == 12).sum())
         sc_after17 = int((sc_active["Saat"] >= 17).sum())
         sc_before8 = int((sc_active["Saat"] < 8).sum())
@@ -2772,7 +2841,7 @@ def main():
         p1, p2, p3, p4, p5 = st.columns(5)
         p1.metric("Kurum Aktif İşlem", f"{len(sc_active):,}".replace(",", "."))
         p2.metric("İl Sıralaması", f"{sc_rank}.")
-        p3.metric("Günlük Ort. İşlem", f"{sc_avg:.1f} ({sc_days} gün)")
+        p3.metric("Günlük Ort. İşlem", f"{sc_avg:.1f} ({sc_weekday_days} iş günü)")
         p4.metric(
             "İptal Kaydı",
             f"{len(sc_cancel)}",
