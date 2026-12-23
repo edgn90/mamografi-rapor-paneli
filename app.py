@@ -732,7 +732,12 @@ def load_and_clean_files(
     return df
 
 
-def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) -> None:
+def style_worksheet(
+    ws,
+    freeze_cell: str = "B2",
+    bold_last_row: bool = False,
+    header_row: int = 1,
+) -> None:
     header_fill = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
     header_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
     zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
@@ -746,8 +751,8 @@ def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) ->
     max_row = ws.max_row
     max_col = ws.max_column
 
-    for row_idx in range(1, max_row + 1):
-        is_header = row_idx == 1
+    for row_idx in range(header_row, max_row + 1):
+        is_header = row_idx == header_row
         is_total = bold_last_row and (row_idx == max_row)
         for col_idx in range(1, max_col + 1):
             cell = ws.cell(row=row_idx, column=col_idx)
@@ -764,7 +769,7 @@ def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) ->
                 )
             else:
                 cell.font = body_font
-                if row_idx % 2 == 0:
+                if (row_idx - header_row) % 2 == 1:
                     cell.fill = zebra_fill
                 cell.alignment = Alignment(
                     horizontal="left" if col_idx == 1 else "right", vertical="center"
@@ -780,7 +785,7 @@ def style_worksheet(ws, freeze_cell: str = "B2", bold_last_row: bool = False) ->
     for col_idx in range(1, max_col + 1):
         col_letter = get_column_letter(col_idx)
         max_len = 0
-        for row_idx in range(1, max_row + 1):
+        for row_idx in range(header_row, max_row + 1):
             val = str(ws.cell(row=row_idx, column=col_idx).value or "")
             if len(val) > max_len:
                 max_len = len(val)
@@ -834,13 +839,48 @@ def prepare_ilce_export_df(ilce_summary: pd.DataFrame, total_weekday_days: int |
     return pd.concat([df_out, total_row], ignore_index=True)
 
 
+def _write_ilce_sheet_with_date_range(
+    writer: pd.ExcelWriter,
+    sheet_name: str,
+    export_df: pd.DataFrame,
+    date_range_str: str,
+) -> None:
+    """İlçe özet sayfasını üstte kapsadığı tarih aralığı başlığıyla Excel'e yazar."""
+    export_df.to_excel(writer, sheet_name=sheet_name, index=False, startrow=2)
+    ws = writer.sheets[sheet_name]
+    max_col = len(export_df.columns)
+    end_col_letter = get_column_letter(max_col)
+
+    ws.merge_cells(f"A1:{end_col_letter}1")
+    ws.merge_cells(f"A2:{end_col_letter}2")
+
+    title_cell = ws["A1"]
+    title_cell.value = "MAMOGRAFİ İŞLEM SAYILARI — İLÇE BAZLI ÖZET RAPORU"
+    title_cell.font = Font(name="Calibri", size=12, bold=True, color="102A43")
+    title_cell.fill = PatternFill(start_color="E6EEF8", end_color="E6EEF8", fill_type="solid")
+    title_cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 22
+
+    date_cell = ws["A2"]
+    date_cell.value = f"Kapsadığı Tarih Aralığı: {date_range_str}"
+    date_cell.font = Font(name="Calibri", size=10, bold=True, color="1B365D")
+    date_cell.fill = PatternFill(start_color="F0F4F8", end_color="F0F4F8", fill_type="solid")
+    date_cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[2].height = 19
+
+    style_worksheet(ws, freeze_cell="B4", bold_last_row=True, header_row=3)
+
+
 @st.cache_data(show_spinner=False)
-def build_ilce_excel_export(ilce_summary: pd.DataFrame, total_weekday_days: int) -> bytes:
+def build_ilce_excel_export(
+    ilce_summary: pd.DataFrame,
+    total_weekday_days: int,
+    date_range_str: str,
+) -> bytes:
     output = io.BytesIO()
     export_df = prepare_ilce_export_df(ilce_summary, total_weekday_days=total_weekday_days)
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        export_df.to_excel(writer, sheet_name="Ilce_Bazli_Ozet", index=False)
-        style_worksheet(writer.sheets["Ilce_Bazli_Ozet"], freeze_cell="B2", bold_last_row=True)
+        _write_ilce_sheet_with_date_range(writer, "Ilce_Bazli_Ozet", export_df, date_range_str)
     return output.getvalue()
 
 
@@ -898,7 +938,7 @@ def build_ilce_pdf_export(
         [
             Paragraph("MAMOGRAFİ İŞLEM SAYILARI — İLÇE BAZLI ÖZET RAPORU", title_style),
             Paragraph(
-                f"Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
+                f"Kapsadığı Tarih Aralığı: <b>{meta_info['date_range']}</b> &nbsp;|&nbsp; "
                 f"Aktif İlçe Sayısı: <b>{len(ilce_summary)}</b> &nbsp;|&nbsp; "
                 f"Rapor Oluşturma: <b>{meta_info['generated_at']}</b>",
                 subtitle_style,
@@ -988,7 +1028,7 @@ def build_ilce_pdf_export(
         canvas_obj.drawString(
             margin,
             8 * mm,
-            "Mamografi İşlem Raporlama Sistemi | İlçe Bazlı İstatistiksel Özet Çıktısı",
+            f"Mamografi İşlem Raporlama Sistemi | İlçe Bazlı Özet ({meta_info['date_range']})",
         )
         canvas_obj.drawRightString(page_w - margin, 8 * mm, f"Sayfa {doc_obj.page}")
         canvas_obj.restoreState()
@@ -1006,6 +1046,7 @@ def build_excel_export(
     daily_summary: pd.DataFrame,
     type_summary: pd.DataFrame,
     shift_kurum_summary: pd.DataFrame,
+    date_range_str: str,
 ) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -1028,7 +1069,7 @@ def build_excel_export(
         kurum_export.to_excel(writer, sheet_name="Kurum_Ozeti", index=False)
 
         ilce_export = prepare_ilce_export_df(ilce_summary, total_weekday_days=total_weekday_days)
-        ilce_export.to_excel(writer, sheet_name="Ilce_Ozeti", index=False)
+        _write_ilce_sheet_with_date_range(writer, "Ilce_Ozeti", ilce_export, date_range_str)
 
         daily_export = daily_summary[
             ["Tarih_Str", "Gün Adı", "Aktif_Islem", "Iptal_Sayisi", "Toplam_Kayit", "Aktif_Kurum_Sayisi"]
@@ -1072,7 +1113,6 @@ def build_excel_export(
 
         style_worksheet(writer.sheets["Kurum_Gun_Matrisi"], freeze_cell="B2", bold_last_row=True)
         style_worksheet(writer.sheets["Kurum_Ozeti"], freeze_cell="B2", bold_last_row=False)
-        style_worksheet(writer.sheets["Ilce_Ozeti"], freeze_cell="B2", bold_last_row=True)
         style_worksheet(writer.sheets["Gunluk_Ozet"], freeze_cell="B2", bold_last_row=False)
         style_worksheet(writer.sheets["Kurum_Turu_Ozeti"], freeze_cell="B2", bold_last_row=False)
         style_worksheet(writer.sheets["Mesai_Saatlik_Analizi"], freeze_cell="B2", bold_last_row=False)
@@ -2249,6 +2289,7 @@ def main():
         daily_summary,
         type_summary,
         shift_kurum_summary,
+        date_range_str,
     )
 
     pdf_meta = {
@@ -2420,12 +2461,15 @@ def main():
 
     with tab_ilce:
         st.subheader("İlçe Bazlı Mamografi İşlem Özeti")
-        st.caption(
-            f"Tarih Aralığı: {date_range_str} | Toplam {len(ilce_summary)} ilçe / bölge listelenmektedir. "
-            f"(Günlük ortalama hafta içi iş günü sayısına bölünmüştür)"
+        st.info(
+            f"**Kapsadığı Tarih Aralığı:** {date_range_str}  |  "
+            f"**Aktif İlçe / Bölge:** {len(ilce_summary)}  |  "
+            f"**Günlük Ortalama Hesabı:** Toplam aktif çekim / Hafta içi iş günü sayısı"
         )
 
-        ilce_excel_bytes = build_ilce_excel_export(ilce_summary, total_weekday_days_in_scope)
+        ilce_excel_bytes = build_ilce_excel_export(
+            ilce_summary, total_weekday_days_in_scope, date_range_str
+        )
         ilce_pdf_bytes = build_ilce_pdf_export(
             ilce_summary, total_weekday_days_in_scope, pdf_meta, logo_bytes=active_pdf_logo_bytes
         )
@@ -2459,7 +2503,7 @@ def main():
             y="İlçe",
             orientation="h",
             text="Aktif_Islem",
-            title="İlçelere Göre Toplam Aktif Mamografi İşlem Sayısı",
+            title=f"İlçelere Göre Toplam Aktif Mamografi İşlem Sayısı ({date_range_str})",
             labels={"Aktif_Islem": "Aktif İşlem Sayısı", "İlçe": ""},
             color_discrete_sequence=["#1B365D"],
         )
